@@ -620,7 +620,11 @@ namespace VbeComplete
                 if (vk == Native.VK_SPACE || Rules.EndsWordKey(vk, shift))
                 {
                     Post(() => _eng.Hide());
-                    return Native.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+                    // ★括号 / 引号也是终结符，但它们同时是第 8 段的配对对象。
+                    //   这里直接 return 就会变成"候选列表一挂着，括号引号全都不补了"。
+                    //   所以配对键只收列表、不放行，交给第 8 段去接（那里也会先 Hide）。
+                    if (Native.PairCharForKey(vk, shift) == '\0')
+                        return Native.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
                 }
                 if (vk == Native.VK_TAB && !shift)
                 {
