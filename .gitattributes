@@ -1,0 +1,10 @@
+# 统一换行：批处理必须是 CRLF，源码以 LF 存
+* text=auto
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.cs text eol=lf
+*.csproj text eol=lf
+*.slnx text eol=lf
+*.ini text eol=lf
+*.md text eol=lf
+*.ico binary

@@ -1,0 +1,21 @@
+# 构建产物
+bin/
+obj/
+dist/
+.vs/
+*.user
+*.suo
+
+# 运行时数据（首次运行时由程序自己生成，不进仓库）
+settings.ini
+autostart.txt
+firstrun.txt
+recent.json
+*.db
+词库说明.txt
+*.log
+
+# 工具目录
+.workbuddy/
+Thumbs.db
+Desktop.ini

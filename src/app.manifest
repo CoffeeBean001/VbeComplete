@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
+  <assemblyIdentity version="1.0.0.0" name="VbeComplete.app" />
+
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <!-- DPI 感知不在这里声明了：.NET 的 WinForms SDK 自己会按
+           `<ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>` 生成这一段。
+           两边都写的话编译器会报 WFO0003（"从 manifest 里删掉高 DPI 设置"）。
+           候选窗按**物理像素**定位，所以这个值必须是 PerMonitorV2 ——
+           换成 SystemAware，缩放 125%/150% 的屏幕上窗口就会偏。 -->
+    </windowsSettings>
+  </application>
+
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 / 11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
+    </application>
+  </compatibility>
+</assembly>
