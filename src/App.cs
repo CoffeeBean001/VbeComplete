@@ -764,20 +764,20 @@ namespace VbeComplete
             }
 
             // ==============================================================
-            // 8. 自动配对括号 / 引号（含中文标点的全角）
+            // 8. 自动配对括号 / 引号（只接管半角；中文标点档一律放行）
             // ==============================================================
             if (!Switches.NoAutoPair && !ctrl && !alt)
             {
                 char half = Native.PairCharForKey(vk, shift);
-                if (half != '\0')
+                // ★只在"确定是半角"时接管（见 Native.ImePunctWide）：中文标点 / 全角档下
+                //   敲出来的是 `（` `“`，替它插一个只会多出后半边；问不到档位也不猜，
+                //   宁可这一下不补，也不能把用户打出来的全角字换成半角。
+                if (half != '\0' && Native.ImePunctWide(Native.GetForegroundWindow()) == 0)
                 {
-                    // 到这里才问输入法状态（要发一次窗口消息）。放在"已经确定要接管这个键"
-                    // 之后，别每次按 Shift 都去问。
-                    char ch = Native.PairCharForIme(half, Native.GetForegroundWindow());
                     Post(() =>
                     {
                         _eng.Hide();
-                        if (!_be.InsertPair(ch)) Native.SendUnicodeChar(ch);
+                        if (!_be.InsertPair(half)) Native.SendUnicodeChar(half);
                     });
                     return Swallow(vk);
                 }

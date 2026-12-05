@@ -591,34 +591,32 @@ namespace VbeComplete
         [DllImport("user32.dll")]
         private static extern uint MapVirtualKey(uint uCode, uint uMapType);
 
-        /// <summary>问一次窗口所属输入法的转换模式；问不到返回 -1（纯 Win32）。</summary>
-        public static int ImeConversionMode(IntPtr hwnd)
+        /// <summary>
+        /// 此刻敲出来的标点是全角还是半角 —— 1 = 全角中文标点，0 = 半角（含"根本没有输入法"），
+        /// -1 = 有输入法但问不到。
+        /// ★自动配对只在 == 0 时接管：全角时敲出来的是 `（` `“`，接管就只能替它插一个，
+        ///   凭空多出后半边；问不到时也不能猜半角（那会把用户打的全角顶成半角），
+        ///   宁可少补一个括号，也不能换掉他打出来的字。
+        /// ★跨进程拿不到 ImmGetContext，只能 ImmGetDefaultIMEWnd + SendMessageTimeout
+        ///   (WM_IME_CONTROL / IMC_GETCONVERSIONMODE)，必须带 SMTO_ABORTIFHUNG：目标卡死时
+        ///   要立刻返回，绝不能让钩子线程被钉住（低级键盘钩子超时会被系统悄悄摘掉）。
+        /// </summary>
+        public static int ImePunctWide(IntPtr hwnd)
         {
+            if (hwnd == IntPtr.Zero) return -1;
             try
             {
-                if (hwnd == IntPtr.Zero) return -1;
                 IntPtr ime = ImmGetDefaultIMEWnd(hwnd);
-                if (ime == IntPtr.Zero) return -1;
+                if (ime == IntPtr.Zero) return 0;        // 没有输入法：只能是半角
                 IntPtr res;
                 IntPtr got = SendMessageTimeout(ime, WM_IME_CONTROL,
                     (IntPtr)IMC_GETCONVERSIONMODE, IntPtr.Zero, SMTO_ABORTIFHUNG, 50, out res);
-                if (got == IntPtr.Zero) return -1;
-                return (int)(res.ToInt64() & 0xFFFF);
+                if (got == IntPtr.Zero) return -1;       // 问不到：别猜
+                int m = (int)(res.ToInt64() & 0xFFFF);
+                return (m & IME_CMODE_NATIVE) != 0 &&
+                       (m & (IME_CMODE_SYMBOL | IME_CMODE_FULLSHAPE)) != 0 ? 1 : 0;
             }
             catch { return -1; }
-        }
-
-        /// <summary>
-        /// 此刻敲出来的标点是不是全角中文标点（必须在中文模式 + 中文标点/全角）。
-        /// ★这里没有开关：输入法什么档就补什么档。曾经有个"强制半角"的选项，一勾上，
-        ///   中文标点档下敲 Shift+9 也被换成半角 `()`，等于中文标点彻底打不出来。
-        /// </summary>
-        public static bool ImeFullwidthPunct(IntPtr hwnd)
-        {
-            int m = ImeConversionMode(hwnd);
-            if (m < 0) return false;
-            return (m & IME_CMODE_NATIVE) != 0 &&
-                   (m & (IME_CMODE_SYMBOL | IME_CMODE_FULLSHAPE)) != 0;
         }
 
         /// <summary>
@@ -641,17 +639,6 @@ namespace VbeComplete
                 return '\0';
             }
             catch { return '\0'; }
-        }
-
-        /// <summary>半角配对字符 -> 输入法此刻真正会打出来的那个（中文标点档换全角）。</summary>
-        public static char PairCharForIme(char half, IntPtr hwnd)
-        {
-            if (half == '(') return ImeFullwidthPunct(hwnd) ? '（' : half;
-            // ★右括号必须一起映射：少了这一条，中文标点档下自动配出的 `（` 按
-            //   `)` 会走"跨过去"判定失败 → 注入半角 `)`，屏幕上是 `（)）`。
-            if (half == ')') return ImeFullwidthPunct(hwnd) ? '）' : half;
-            if (half == '"') return ImeFullwidthPunct(hwnd) ? '“' : half;
-            return half;
         }
 
     }
