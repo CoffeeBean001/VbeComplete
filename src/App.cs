@@ -991,6 +991,10 @@ namespace VbeComplete
             return string.Equals(fgCls, VbeFrameClass, StringComparison.OrdinalIgnoreCase);
         }
 
+        /// <summary>某份快照里"光标前那个词"（取词判据只有 Rules.WordBeforeDisp 一处）。</summary>
+        private static string WordBeforeSnap(Snapshot snap)
+            => snap == null ? "" : Rules.WordBeforeDisp(snap.Text, snap.CaretCol);
+
         private void PollOnce()
         {
             if (!_running) return;
@@ -1209,48 +1213,67 @@ namespace VbeComplete
                         }
                     }
                 }
-                else if (_popupVisible)
+                else
                 {
-                    // 文本没变、光标动了 = 移动光标，不是打字。同行里点一下鼠标 / 按左右键 /
-                    // 按 Home，候选窗就跟着光标跑、列表一直挂着，所以一律收起。
-                    // 但"刚敲完一个字符"那一刻也会长成这样 —— 快照不是原子的，VBE 先落文本
-                    // 再挪光标，于是上一轮读到"新文本 + 旧光标"（据此弹了窗），这一轮读到
-                    // "文本没变 + 光标前进一格"，被当成鼠标移动当场收窗。用户看到的是一闪
-                    // 而过（`For i` / `End Su` 这类只补一个字母的位置最明显）。
-                    // 鼠标 / 方向键不会更新 _lastTextTs，所以只认"刚敲过字"这一种。
+                    // 文本没变（文本这一维没变），但光标可能动了。
+                    // 鼠标 / 方向键不会更新 _lastTextTs，所以"打字"只认"刚敲过字"这一种。
                     // 判据必须收紧：只有"光标往前挪了几格"才是这个竞态 —— 一次轮询可能落下
                     // 1~4 个字符（快打字），挪得再多、或者往后，就不像打字了。
                     int step = _lastSnap == null ? 0 : snap.CaretCol - _lastSnap.CaretCol;
                     bool typingRace = Environment.TickCount64 - _lastTextTs <= TypingRaceMs &&
                                       step >= 1 && step <= 4;
-                    // 这一跳如果正是"把词终结掉"的那个字符（`arr=` / `MsgBox(` / `f 1,`），
-                    // 快照非原子的另一半就露出来了：上一轮读到"新文本 + 旧光标"，取词照旧取到
-                    // `arr`（候选窗重新对着 `arr` 画了一遍，看起来毫无变化），这一轮文本没变、
-                    // 只有光标前进 ⇒ 被当成 typingRace 放过；而文本再也不会变，Trigger 再也
-                    // 走不到，窗口就一直挂着不走。所以 typingRace 不能无条件放过：按当前真实
-                    // 光标再问一次"前面还有词吗"——空了就是词已经写完，收窗。判据纯文本、零 COM。
-                    if (typingRace)
+                    // 取词只在"像打字"的这一跳做：闲置时每 150ms 一跳，没必要为它建一个 mapper。
+                    string wordNow = typingRace ? Rules.WordBeforeDisp(snap.Text, snap.CaretCol) : null;
+
+                    if (_popupVisible)
                     {
-                        int colNow = CaretMapper.For(snap.Text).CharColFromDisp(snap.CaretCol);
-                        if (Rules.WordBefore(snap.Text ?? "", colNow, out _).Length == 0)
+                        // 文本没变、光标动了 = 移动光标，不是打字。同行里点一下鼠标 / 按左右键 /
+                        // 按 Home，候选窗就跟着光标跑、列表一直挂着，所以一律收起。
+                        // 但"刚敲完一个字符"那一刻也会长成这样 —— 快照不是原子的，VBE 先落文本
+                        // 再挪光标，于是上一轮读到"新文本 + 旧光标"（据此弹了窗），这一轮读到
+                        // "文本没变 + 光标前进一格"，被当成鼠标移动当场收窗。用户看到的是一闪
+                        // 而过（`For i` / `End Su` 这类只补一个字母的位置最明显）。
+                        //
+                        // 这一跳如果正是"把词终结掉"的那个字符（`arr=` / `MsgBox(` / `f 1,`），
+                        // 快照非原子的另一半就露出来了：上一轮取词照旧取到 `arr`（候选窗重新
+                        // 对着 `arr` 画了一遍，看起来毫无变化），这一轮文本没变、只有光标前进
+                        // ⇒ 被当成 typingRace 放过；而文本再也不会变，Trigger 再也走不到，
+                        // 窗口就一直挂着不走。所以 typingRace 不能无条件放过：按当前真实
+                        // 光标再问一次"前面还有词吗"——空了就是词已经写完，收窗。判据纯文本、零 COM。
+                        if (typingRace)
+                        {
+                            if (wordNow.Length == 0) _eng.Hide();
+                            // ★同一个竞态的另一半（打全了还提示 / 该弹却一直不弹）：
+                            //   上一轮那屏候选是拿**短一格甚至空**的词算出来的。文本从此不再
+                            //   变化 ⇒ 下面的 changed 分支再也走不到。这里把这一屏和"光标前
+                            //   真实的词"对一次账：对不上就交给 Trigger 重算（它会自己判
+                            //   "打全了"收窗、"还没打全"换成一屏新候选）。
+                            else if (!_eng.ListMatches(snap)) _eng.Trigger(false, snap);
+                        }
+                        else if (_lastSnap == null || _lastSnap.CaretCol != snap.CaretCol)
+                        {
                             _eng.Hide();
+                        }
+                        _lastSnap = snap;      // 让比较基准前进，别每轮都判成"动了"
                     }
-                    else if (_lastSnap == null || _lastSnap.CaretCol != snap.CaretCol)
+                    else
                     {
-                        _eng.Hide();
+                        // 候选窗没开、文本也没变时，比较基准照样要前进。否则 `_lastSnap` 冻在旧值上：
+                        //   ① 鼠标点到另一行（那时候选窗多半没开）⇒ `_lastSnap.Line` 还是老行；
+                        //      接着打第一个字时 `lineJumped` 判成 true ⇒ AutoTriggerWanted 拒绝弹窗，
+                        //      用户看到的现象是"换行之后第一个字没候选";
+                        //   ② 光标列也冻着 ⇒ typingRace 的 step 能算出"跨了十万列"。
+                        // 但往前推之前还要补一件事：如果上一轮也是"新文本 + 旧光标"，它取到的
+                        //   **空词 / 短词** ⇒ 那一轮 Trigger 什么都没弹出来，而文本不会再变、
+                        //   没人再来判一次 ⇒ 用户看到的是"打完这个字母，提示始终不出现"。
+                        //   形状对得上（刚敲过字、同一行、光标只前进 1~4 格、词还真的变了）就补判一次。
+                        if (typingRace && wordNow.Length > 0 && _lastSnap != null &&
+                            !string.Equals(wordNow, WordBeforeSnap(_lastSnap), StringComparison.Ordinal))
+                        {
+                            _eng.Trigger(false, snap);
+                        }
+                        _lastSnap = snap;
                     }
-                    _lastSnap = snap;      // 让比较基准前进，别每轮都判成"动了"
-                }
-                else
-                {
-                    // 候选窗没开、文本也没变时，比较基准照样要前进。否则 `_lastSnap` 冻在旧值上：
-                    //   ① 鼠标点到另一行（那时候选窗多半没开）⇒ `_lastSnap.Line` 还是老行；
-                    //      接着打第一个字时 `lineJumped` 判成 true ⇒ AutoTriggerWanted 拒绝弹窗，
-                    //      用户看到的现象是"换行之后第一个字没候选";
-                    //   ② 光标列也冻着 ⇒ typingRace 的 step 能算出"跨了十万列"。
-                    // 这里文本/行号/模块都没变（changed == false 已经保证了），
-                    // 推进基准只会让"光标列"这一个维度前进一步，不影响别的判据。
-                    _lastSnap = snap;
                 }
             }
             catch { }

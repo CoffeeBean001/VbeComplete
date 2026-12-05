@@ -116,6 +116,7 @@ namespace VbeComplete
         private string _ctxModule;
         private int _ctxLine;
         private int _ctxWordStart;
+        private string _ctxWord;
 
         public IReadOnlyList<Candidate> Items => _items;
         public int SelectedIndex => _sel;
@@ -697,6 +698,7 @@ namespace VbeComplete
             _ctxModule = snap.Module ?? "";
             _ctxLine = snap.Line;
             _ctxWordStart = wordStart;
+            _ctxWord = word;
             Visible = true;
             OnShow?.Invoke(_items, _sel, _top);
             return true;
@@ -1020,6 +1022,26 @@ namespace VbeComplete
             _sel = 0; _top = 0;
             _wordComplete = false;
             OnHide?.Invoke();
+        }
+
+        /// <summary>
+        /// 这一屏候选还是不是"光标前这个词"的答案 —— 给轮询复核用。
+        /// ★背景：快照不是原子的（VBE 先落文本、后挪光标）。上一轮可能读到"新文本 + 旧光标"，
+        ///   候选就是拿短一格的词（甚至空词）算出来的；而文本从此不再变化，触发条件
+        ///   （changed）再也走不到 ⇒ 窗口一直挂着那一屏错候选：打全了还在提示，
+        ///   该弹的却什么都没弹。轮询每跳复核一次，对不上就让 Trigger 重算。
+        /// </summary>
+        public bool ListMatches(Snapshot snap)
+        {
+            if (!Visible || snap == null) return false;
+            if (!string.Equals(snap.Module ?? "", _ctxModule ?? "", StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (snap.Line != _ctxLine) return false;
+            string line = snap.Text ?? "";
+            int caret = CaretMapper.For(line).CharColFromDisp(snap.CaretCol);
+            string word = Rules.WordBefore(line, caret, out int wordStart);
+            if (wordStart != _ctxWordStart) return false;
+            return string.Equals(word, _ctxWord, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>接受选中的候选：写回 VBE，然后收起窗口。</summary>

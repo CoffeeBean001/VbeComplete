@@ -32,6 +32,18 @@ namespace VbeComplete
             return line.Substring(j + 1, i - j);
         }
 
+        /// <summary>
+        /// 取光标左边那个词，**按显示列**给（VBE 的 GetSelection 给的是显示列）——
+        /// 换算是 CaretMapper 那一处的事，调用方不必自己先转成字符列。
+        /// 轮询那边每跳都要问一次"光标前的词变了没有"，所以这一版不许分配字符串以外的东西。
+        /// </summary>
+        public static string WordBeforeDisp(string line, int dispCol)
+        {
+            line = line ?? "";
+            int col = CaretMapper.For(line).CharColFromDisp(dispCol);
+            return WordBefore(line, col, out _);
+        }
+
         /// <summary>把 [wordStartCol, endCol) 换成 completion（列都是 1-based）。</summary>
         public static string ReplaceWord(string line, int wordStartCol, int endCol, string completion)
         {
