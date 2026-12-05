@@ -602,7 +602,7 @@ namespace VbeComplete
         /// 过程头行属于**模块级**语法位置，Private / Public / Static / Declare
         ///   在这里合法；但 Parser.ProcOfLine 把 StartLine 也算进过程体（形参 / 局部
         ///   变量的作用域需要），直接拿它当 inProc 会把这些关键字全剔掉。
-        ///   EnsurePool 解析前还会把正在打的半截词挖成空格（BlankToken），于是
+        ///   Scope.Analyze 解析前会把正在打的半截词挖成空格（BlankTokenInLine），于是
         ///   `pri Function …` 又变成完整的 `     Function …` 过程头 —— 用户报的
         ///   "在写好的函数前面插入 private，打 pri / pub 都不提示"就是这样被挡住的：
         ///   候选里只剩不受场合限制的 Print / Partition。
@@ -821,27 +821,42 @@ namespace VbeComplete
         }
 
         /// <summary>
-        /// 把模块全文里"正在输入的那个词"挖成空格，免得半截名字被当成声明、在池子里提示
+        /// 把这一行里"正在输入的那个词"挖成空格，免得半截名字被当成声明、在池子里提示
         /// 它自己（`Dim glo|`）。
-        /// ★先核对那一行那一列确实就是这个词，对不上就原样返回：全文有缓存、可能比光标慢
-        ///   一拍，宁可这次不挖，也不能拿错位的位置把别人挖掉（挖坏 Dim 会让整个模块解析失败）。
+        /// <para>★位置对得上（忽略大小写）才挖，对不上就原样返回：全文/行文本有缓存、
+        ///   可能比光标慢一拍，宁可这次不挖，也不能拿错位的位置把别人挖掉
+        ///   （挖坏 Dim 会让整个模块解析失败）。</para>
         /// </summary>
-        public static string BlankToken(string moduleText, int line1, int startCol1, string token)
+        public static string BlankTokenInLine(string line, int startCol1, string token)
         {
-            if (string.IsNullOrEmpty(moduleText) || string.IsNullOrEmpty(token) ||
-                line1 < 1 || startCol1 < 1)
-                return moduleText;
-            string unified = moduleText.Replace("\r\n", "\n").Replace('\r', '\n');
-            var lines = unified.Split('\n');
-            if (line1 > lines.Length) return moduleText;
-            string ln = lines[line1 - 1];
+            if (string.IsNullOrEmpty(line) || string.IsNullOrEmpty(token)) return line ?? "";
             int s = startCol1 - 1;
             int n = token.Length;
-            if (s < 0 || n <= 0 || s + n > ln.Length) return moduleText;
-            if (string.Compare(ln, s, token, 0, n, StringComparison.OrdinalIgnoreCase) != 0)
-                return moduleText;
-            lines[line1 - 1] = ln.Substring(0, s) + new string(' ', n) + ln.Substring(s + n);
-            return string.Join("\n", lines);
+            if (s < 0 || n <= 0 || s + n > line.Length) return line;
+            if (string.Compare(line, s, token, 0, n, StringComparison.OrdinalIgnoreCase) != 0) return line;
+            return line.Substring(0, s) + new string(' ', n) + line.Substring(s + n);
+        }
+
+        /// <summary>
+        /// 一行的内容指纹：FNV-1a，跳过空白、把行号混进种子。
+        /// <para>行号参与是为了"整模块指纹 = 各行指纹异或"能区分换行/挪行 ——
+        /// 两行同样的内容互换位置，不带行号的话异或不变，池子就不会重建。</para>
+        /// <para>跳过空白与 <see cref="Engine"/> 的 PoolHash 一致：VBE 保存时重排缩进
+        /// 不会让池子白重建一次。</para>
+        /// </summary>
+        public static ulong HashLine(string line, int lineNo)
+        {
+            const ulong offset = 14695981039346656037UL;
+            const ulong prime = 1099511628211UL;
+            ulong h = (offset ^ (ulong)(lineNo + 1)) * prime;
+            if (line == null) return h;
+            for (int i = 0; i < line.Length; i++)
+            {
+                char ch = line[i];
+                if (char.IsWhiteSpace(ch)) continue;
+                h = (h ^ ch) * prime;
+            }
+            return h;
         }
 
         // 点号左边允许出现的"能取成员的东西"的末尾字符：`Range("A1")` / `arr(0)` /
@@ -1052,11 +1067,19 @@ namespace VbeComplete
         /// 打全就该收起列表 —— 否则按 Tab 会把已经打完的名字再补一遍。
         /// </summary>
         public static bool PrefixIsResolved(string word, IList<string> matches)
+            => PrefixIsResolved(word, matches, static (string s) => s);
+
+        /// <summary>
+        /// 同上，但候选是任意结构（引擎那边是 <c>Candidate</c>）：省掉每次触发
+        /// 把 240 条名字抄进一个临时 List 的分配与拷贝。
+        /// </summary>
+        public static bool PrefixIsResolved<T>(string word, IList<T> matches, Func<T, string> nameOf)
         {
             if (string.IsNullOrEmpty(word) || matches == null || matches.Count == 0) return false;
             bool exact = false;
-            foreach (var m in matches)
+            for (int i = 0; i < matches.Count; i++)
             {
+                string m = nameOf(matches[i]);
                 if (string.Equals(m, word, StringComparison.OrdinalIgnoreCase)) { exact = true; continue; }
                 if (m.Length > word.Length &&
                     m.StartsWith(word, StringComparison.OrdinalIgnoreCase))

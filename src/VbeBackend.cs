@@ -28,6 +28,8 @@ namespace VbeComplete
     {
         Snapshot Snapshot(bool verify = true);
         string ModuleText();
+        /// <summary>池子键用的"挖掉正在输入的词"之后的内容指纹（不读全文，零 COM）。</summary>
+        bool TryContentStamp(Snapshot snap, int wordStart, string word, out ulong stamp, out int count);
         List<string> ComponentNames();
         List<ModuleScope> ProjectScopes(out int signature);
         bool ApplyCompletion(int lineNo, int wordStartCol, int endCol,
@@ -50,6 +52,11 @@ namespace VbeComplete
         // 逐行缓存 + "当前那一行变了"的补丁：整模块缓存作废就 `cm.Lines(1, count)`
         //   全量重读，200 行约 8KB、2000 行约 80KB，**一个字一次**。只换掉变了的那一行。
         private string[] _modLines;              // 与 _modText 同源的逐行拆分
+        // 逐行指纹（位置加权）的异或：换掉正在输入那一行就能算出新指纹，
+        //   不必再把整块模块拼回来、扫一遍。行号参与加权，换行/挪行同样会变。
+        private ulong[] _lineHash;
+        private ulong _modXor;
+        private bool _modTextStale;              // 打过补丁：全文要拼的时候再拼
         private DateTime _modFullAt = DateTime.MinValue;   // 上次**全量**重读的时刻
         private readonly double _modFullMaxAge = Settings.Double("MOD_FULL_TTL", 2.0);
         private int _pendingLine;                // 待打补丁的行号（1-based，0 = 没有）
@@ -114,6 +121,9 @@ namespace VbeComplete
             _modCount = -1;
             _modAt = DateTime.MinValue;
             _modLines = null;
+            _lineHash = null;
+            _modXor = 0;
+            _modTextStale = false;
             _modFullAt = DateTime.MinValue;
             _pendingLine = 0;
             // 宿主重开 / 换了工程之后，缓存的 ModuleScope 属于**上一个工程**。
@@ -225,6 +235,9 @@ namespace VbeComplete
                     _modCount = -1;
                     _modAt = DateTime.MinValue;
                     _modLines = null;
+                    _lineHash = null;
+                    _modXor = 0;
+                    _modTextStale = false;
                     _modFullAt = DateTime.MinValue;
                     _pendingLine = 0;
                 }
@@ -280,11 +293,11 @@ namespace VbeComplete
                             _pendingLine = 0;
                             _pendingText = "";
                             _modAt = DateTime.UtcNow;
-                            return _modText;
+                            return WholeText();
                         }
                         // 补丁打不上（行号越界 / 逐行缓存不可用）⇒ 老实全量重读
                     }
-                    else return _modText;
+                    else return WholeText();
                 }
 
                 string all = count > 0 ? Convert.ToString(cm.Lines(1, count)) : "";
@@ -294,6 +307,8 @@ namespace VbeComplete
                 _modAt = DateTime.UtcNow;
                 _modFullAt = DateTime.UtcNow;
                 _modLines = SplitModuleLines(_modText, count);
+                _modTextStale = false;
+                IndexLines();
                 _pendingLine = 0;
                 _pendingText = "";
                 return _modText;
@@ -308,25 +323,89 @@ namespace VbeComplete
         private bool ApplyPendingLine(int lineNo, string text)
         {
             if (_modLines == null) return false;
-            string patched = PatchModuleLine(_modLines, lineNo, text);
-            if (patched == null) return false;
-            _modText = patched;
+            if (!PatchModuleLine(_modLines, lineNo, text)) return false;
+            // 只更新这一行的指纹；全文**先不拼**，等真的有人要（要重新解析）时再拼。
+            //   一个键省掉一次 60~150KB 的字符串拼接。
+            if (_lineHash != null && lineNo >= 1 && lineNo <= _lineHash.Length)
+            {
+                _modXor ^= _lineHash[lineNo - 1];
+                _lineHash[lineNo - 1] = Rules.HashLine(text ?? "", lineNo);
+                _modXor ^= _lineHash[lineNo - 1];
+            }
+            _modTextStale = true;
+            return true;
+        }
+
+        /// <summary>整模块全文。补丁之后按需拼回来（一次重建拼一次，不是每个键一次）。</summary>
+        private string WholeText()
+        {
+            if (_modTextStale && _modLines != null)
+            {
+                _modText = string.Join("\r\n", _modLines);
+                _modTextStale = false;
+            }
+            return _modText;
+        }
+
+        /// <summary>重算逐行指纹表（全量重读后调用一次）。</summary>
+        private void IndexLines()
+        {
+            _modXor = 0;
+            if (_modLines == null) { _lineHash = null; return; }
+            var h = new ulong[_modLines.Length];
+            ulong x = 0;
+            for (int i = 0; i < h.Length; i++)
+            {
+                h[i] = Rules.HashLine(_modLines[i], i + 1);
+                x ^= h[i];
+            }
+            _lineHash = h;
+            _modXor = x;
+        }
+
+        /// <summary>
+        /// 池子键用的内容指纹：整模块逐行指纹异或，再把"正在输入的那一行"换成
+        /// 挖掉这个词之后的版本。与 <see cref="Engine"/> 的 PoolHash 同一口径
+        /// （忽略空白与半截词），但只算一行 ⇒ 每个键 O(行长)。
+        /// <para>返回 false 时调用方退回"取全文 + 扫一遍"。退的只有两种情况：
+        /// 没有逐行缓存（模块刚换 / 行数对不上）、模块名对不上（上层会去读全文并重认模块）。</para>
+        /// </summary>
+        public bool TryContentStamp(Snapshot snap, int wordStart, string word, out ulong stamp, out int count)
+        {
+            stamp = 0;
+            count = 0;
+            if (snap == null) return false;
+            // 全量重读的 TTL 到了就先把模块重读一遍（后台宏改了模块只能靠这一下发现）。
+            // ★这里必须**自己**重读、再算指纹，不能直接返回 false 让上层走"取全文"那条路：
+            //   两条路的键前缀不同（s| / h|），白白让池子重建一次（8~20ms）—— 而内容
+            //   其实根本没变。
+            if (_modFullAt == DateTime.MinValue ||
+                (DateTime.UtcNow - _modFullAt).TotalSeconds >= _modFullMaxAge)
+            {
+                if (ModuleText() == null) return false;
+            }
+            if (_modLines == null || _lineHash == null) return false;
+            if (!string.Equals(_modName, snap.Module ?? "", StringComparison.Ordinal)) return false;
+            int line = snap.Line;
+            if (line < 1 || line > _lineHash.Length) return false;
+
+            count = _modLines.Length;
+            string blanked = Rules.BlankTokenInLine(snap.Text ?? "", wordStart, word);
+            stamp = _modXor ^ _lineHash[line - 1] ^ Rules.HashLine(blanked, line);
             return true;
         }
 
         /// <summary>
-        /// 把"当前那一行"的新文本打进逐行缓存，返回拼好的整段文本。
-        /// <para>★抽成静态纯函数是为了能离线验证：这是"每个按键不再全量重读
-        ///   整个模块"那条优化的**唯一**正确性支点 —— 补丁打歪了，候选池就会
-        ///   拿旧的模块内容去算（少一个变量名 / 多一个已删的变量名）。</para>
-        /// <para>打不上（逐行缓存不可用 / 行号越界）返回 null —— 调用方改成全量重读。</para>
+        /// 把"当前那一行"的新文本打进逐行缓存（原地改，不拼全文）。
+        /// <para>★这是"每个按键不再全量重读整个模块"的**唯一**正确性支点 ——
+        ///   补丁打歪了，候选池就会拿旧的模块内容去算（少一个变量名 / 多一个已删的变量名）。</para>
+        /// <para>打不上（逐行缓存不可用 / 行号越界）返回 false —— 调用方改成全量重读。</para>
         /// </summary>
-        internal static string PatchModuleLine(string[] lines, int lineNo, string text)
+        internal static bool PatchModuleLine(string[] lines, int lineNo, string text)
         {
-            if (lines == null || lineNo < 1 || lineNo > lines.Length) return null;
+            if (lines == null || lineNo < 1 || lineNo > lines.Length) return false;
             lines[lineNo - 1] = text ?? "";
-            // 重新拼回整段：与 `cm.Lines(1, count)` 的分行一致（CRLF 连接、无尾随换行）
-            return string.Join("\r\n", lines);
+            return true;
         }
 
         /// <summary>
@@ -379,6 +458,9 @@ namespace VbeComplete
             _modCount = -1;
             _modAt = DateTime.MinValue;
             _modLines = null;
+            _lineHash = null;
+            _modXor = 0;
+            _modTextStale = false;
             _modFullAt = DateTime.MinValue;
             _pendingLine = 0;
             InvalidateSnapshot();
@@ -394,6 +476,9 @@ namespace VbeComplete
             _modCount = -1;
             _modAt = DateTime.MinValue;
             _modLines = null;
+            _lineHash = null;
+            _modXor = 0;
+            _modTextStale = false;
             _modFullAt = DateTime.MinValue;
             _pendingLine = 0;
         }

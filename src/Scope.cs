@@ -80,7 +80,7 @@ namespace VbeComplete
         /// </summary>
         public List<string> Controls = new List<string>();
 
-        /// <summary>行数。池子缓存用它判"文本变了没有"。</summary>
+        /// <summary>行数。ProjectScopes 的逐模块缓存靠它判"这个模块变没变"。</summary>
         public int LineCount;
 
         /// <summary>
@@ -259,7 +259,60 @@ namespace VbeComplete
             return i == s ? null : code.Substring(s, i - s).ToLowerInvariant();
         }
 
-        private static readonly Regex ReIdent = new Regex(Id, RegexOptions.Compiled);
+        /// <summary>
+        /// 逐个吐出标识符（与 <see cref="Id"/> 同一条判据）：Unicode 字母/下划线开头，
+        /// 后续字母/数字/下划线，末尾可跟一个 `% &amp; # @ $`。
+        /// <para>★为什么不用正则逐行扫：一个模块几万个标识符，每命中一次都要
+        /// 一个 Match 对象（还有 MatchCollection），几 MB 垃圾换来的只是
+        /// "下标 + 长度"。手扫一遍、结构体游标，零分配。</para>
+        /// </summary>
+        private struct IdentScanner
+        {
+            private readonly string _s;
+            private int _i;
+            public int Index;
+            public int Length;
+
+            public IdentScanner(string s)
+            {
+                _s = s ?? "";
+                _i = 0;
+                Index = 0;
+                Length = 0;
+            }
+
+            public bool MoveNext()
+            {
+                string s = _s;
+                int n = s.Length;
+                int i = _i;
+                while (i < n)
+                {
+                    char c = s[i];
+                    if (char.IsLetter(c) || c == '_')
+                    {
+                        int st = i++;
+                        while (i < n)
+                        {
+                            char d = s[i];
+                            if (char.IsLetter(d) || char.IsNumber(d) || d == '_') i++;
+                            else break;
+                        }
+                        if (i < n && IsIdTail(s[i])) i++;
+                        Index = st;
+                        Length = i - st;
+                        _i = i;
+                        return true;
+                    }
+                    i++;
+                }
+                _i = i;
+                return false;
+            }
+
+            private static bool IsIdTail(char c) =>
+                c == '%' || c == '&' || c == '#' || c == '@' || c == '$';
+        }
         /// <summary>行首标识符 / `As [New] Type` / 参数修饰词。★预编译：
         /// 现场 `"^(" + Id + ")"` 拼 Regex 时，解析一个模块就能新建几十个对象，
         /// 每个都要重新编译模式。</summary>
@@ -328,11 +381,19 @@ namespace VbeComplete
             @"^[ \t]*Set[ \t]+(" + Id + @")[ \t]*=[ \t]*New[ \t]+(" + Id + ")",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-        /// <summary>解析一个模块。text 为 null 时返回一个空壳（绝不返回 null）。</summary>
-        public static ModuleScope Analyze(string module, string text)
+        /// <summary>
+        /// 解析一个模块。text 为 null 时返回一个空壳（绝不返回 null）。
+        /// <para>blank* 是"正在输入的那个词"（1-based）：解析前把那一行里的它挖成空格，
+        /// 池子里就不会出现这个词自己。★按行挖，不复制整段文本 —— 反正下面本来就要
+        /// 切行，比"先拼一份挖空的全文再切一遍"省两次整模块拷贝。</para>
+        /// </summary>
+        public static ModuleScope Analyze(string module, string text,
+            int blankLine = 0, int blankStart = 0, string blankToken = null)
         {
             var ms = new ModuleScope { Module = module ?? "" };
             var lines = Parser.SplitLines(text);
+            if (!string.IsNullOrEmpty(blankToken) && blankLine >= 1 && blankLine <= lines.Length)
+                lines[blankLine - 1] = Rules.BlankTokenInLine(lines[blankLine - 1], blankStart, blankToken);
             ms.LineCount = lines.Length;
 
             // 切一次、CodeOnly 算一次，各家共用。各自重新切一遍的话（SplitLines +
@@ -603,30 +664,42 @@ namespace VbeComplete
                 //   这一段与下面两段共用 —— 各自再算一遍就是同一个模块被扫 4 遍。
                 string c0 = physical[ri + 1];
                 if (c0.Length == 0) continue;
-                foreach (Match m0 in ReIdent.Matches(c0))
+                var scan0 = new IdentScanner(c0);
+                while (scan0.MoveNext())
                 {
-                    string w0 = Clean(m0.Value);
+                    string w0 = Clean(c0, scan0.Index, scan0.Length);
                     if (w0.Length == 0) continue;
+                    // 这一遍只为"没声明过的名字"分两类（像调用 / 像值），供下面那道
+                    //   callOnly 闸用。词库名字与已声明的名字根本走不到那道闸
+                    //   （下面按集合直接 continue），这里先剔掉，省下的正是最费的位置判据。
+                    if (VbaBuiltins.IsBuiltin(w0)) continue;
+                    if (declaredGlobal.Contains(w0)) continue;
+                    if ((ri + 1) < owner.Length && owner[ri + 1] != null)
+                    {
+                        HashSet<string> procs0;
+                        if (declaredByProc.TryGetValue(w0, out procs0) && procs0.Contains(owner[ri + 1]))
+                            continue;
+                    }
                     // `As Range` / `Dim x As Range` 里的 Range 是**类型名**：
                     // 它既不是函数调用、也不是值 —— 归类成"值"会让 `Range("d2")`
                     // 那条判据失效（`!usedAsValue` 永远不成立）。
-                    if (IsAfterAs(c0, m0)) continue;
+                    if (IsAfterAs(c0, scan0.Index, scan0.Length)) continue;
                     // `Implements IFoo`：接口名不是变量
-                    if (PrevWordIs(c0, m0, "Implements")) continue;
+                    if (PrevWordIs(c0, scan0.Index, "Implements")) continue;
                     // `GoTo done` / `On Error GoTo fail`：那是**行标签**，不是变量
-                    if (PrevWordIs(c0, m0, "GoTo") || PrevWordIs(c0, m0, "GoSub") ||
-                        PrevWordIs(c0, m0, "Resume"))
+                    if (PrevWordIs(c0, scan0.Index, "GoTo") || PrevWordIs(c0, scan0.Index, "GoSub") ||
+                        PrevWordIs(c0, scan0.Index, "Resume"))
                         continue;
                     // `错误处理:` 这种**标签定义**整行也只有它自己，同样不是变量
-                    if (IsLabelDefinition(c0, m0)) continue;
+                    if (IsLabelDefinition(c0, scan0.Index, scan0.Length)) continue;
 
-                    if (FollowedByParen(c0, m0))
+                    if (FollowedByParen(c0, scan0.Index, scan0.Length))
                     {
                         // `arr(1) = 5` 与 `ReDim arr(10)` 里的 arr 是**数组变量**，
                         //   不是函数调用。只看"后面有没有括号"会把它们误判成调用，
                         //   于是"只写下标、从不写 arr = ..."的数组变量一个都提示不出来
                         //   （`Cells(1,1)` 那种宿主函数则相反，本来就该排除）。
-                        if (IsArrayLikeUse(c0, m0)) usedAsValue.Add(w0);
+                        if (IsArrayLikeUse(c0, scan0.Index, scan0.Length)) usedAsValue.Add(w0);
                         else callOnly.Add(w0);
                     }
                     else usedAsValue.Add(w0);
@@ -642,6 +715,9 @@ namespace VbeComplete
             {
                 string cw = physical[wi + 1];      // 复用 SplitLogical 那一遍的结果
                 if (cw.Length == 0) continue;
+                // 三个正则都要求"有等号"或"是 For 开头"（`For Each x In`）——
+                //   先用两个字符判据挡掉绝大多数行，正则就不用进引擎了。
+                if (cw.IndexOf('=') < 0 && FirstWordLower(cw) != "for") continue;
                 Match mw = ReImpForEach.Match(cw);
                 if (!mw.Success) mw = ReImpFor.Match(cw);
                 if (!mw.Success) mw = ReImpAssign.Match(cw);
@@ -680,28 +756,44 @@ namespace VbeComplete
                     inFreeTypeBlock = true;
                     continue;                       // Type 名字本身由 Decls 收
                 }
-                foreach (Match m in ReIdent.Matches(code))
+                // 三态闸的顺序：**结果与顺序无关**（都是 continue），所以先把最便宜的
+                //   两类挡掉 —— 词库名字（池子里本来就有）与已声明的名字（走 Decls）。
+                //   一个模块里绝大多数标识符在这里就结束了，后面那串位置判据基本不用跑。
+                string curProc0 = (ln + 1) < owner.Length ? owner[ln + 1] : null;
+                var scan = new IdentScanner(code);
+                while (scan.MoveNext())
                 {
-                    string w = Clean(m.Value);
+                    string w = Clean(code, scan.Index, scan.Length);
                     if (w.Length == 0) continue;
+                    if (VbaBuiltins.IsBuiltin(w)) continue;
+                    if (declaredGlobal.Contains(w)) continue;
+                    if (curProc0 != null)
+                    {
+                        HashSet<string> procs0;
+                        if (declaredByProc.TryGetValue(w, out procs0) && procs0.Contains(curProc0))
+                            continue;
+                    }
+                    // `Option Explicit` 的模块只收"像宿主对象"的名字（别的一律会被
+                    //   下面那道 HonorExplicit 闸剔掉）。提前判，省掉五六次位置判据。
+                    if (HonorExplicit && ms.OptionExplicit && !LooksLikeHostObject(code, scan.Index, scan.Length)) continue;
 
                     // 前面紧挨着点号 = 成员访问（`wsR.Cells` 的 Cells、`.Value`、
                     //   `Debug.Print` 的 Print）。收进来就成了全工程可用的裸名 —— 用户在任意
                     //   模块打 `cell` 都会冒出 `Cells`。
                     //   ★方向别搞反：LooksLikeHostObject 看"后面跟点号"（对象名要留），
                     //   这里看"前面是点号"（成员名要丢）。
-                    if (IsMemberAccess(code, m)) continue;
+                    if (IsMemberAccess(code, scan.Index, scan.Length)) continue;
 
                     // 下面这几类**按位置**判断（不能只看名字）：
                     //   同一个 `Range` 既可能是 `As Range` 的类型、也可能是调用的函数，
                     //   所以判据必须落在"这一次出现"上，而不是名字集合上。
-                    if (IsAfterAs(code, m)) continue;                        // As Xxx
-                    if (PrevWordIs(code, m, "Implements")) continue;         // Implements IFoo
-                    if (PrevWordIs(code, m, "GoTo") ||
-                        PrevWordIs(code, m, "GoSub") ||
-                        PrevWordIs(code, m, "Resume")) continue;             // GoTo 标签
-                    if (IsLabelDefinition(code, m)) continue;                // `错误处理:`
-                    if (IsNamedArg(code, m)) continue;                       // `f(Name:=1)`
+                    if (IsAfterAs(code, scan.Index, scan.Length)) continue;                        // As Xxx
+                    if (PrevWordIs(code, scan.Index, "Implements")) continue;         // Implements IFoo
+                    if (PrevWordIs(code, scan.Index, "GoTo") ||
+                        PrevWordIs(code, scan.Index, "GoSub") ||
+                        PrevWordIs(code, scan.Index, "Resume")) continue;             // GoTo 标签
+                    if (IsLabelDefinition(code, scan.Index, scan.Length)) continue;                // `错误处理:`
+                    if (IsNamedArg(code, scan.Index, scan.Length)) continue;                       // `f(Name:=1)`
 
                     if (VbaBuiltins.IsKeyword(w)) continue;
                     // 词库里有的名字（函数 / 类型 / 关键字）不需要再从"全量
@@ -711,9 +803,9 @@ namespace VbeComplete
                     //   顺带把 `On Error GoTo …` 里的 `Error` 这类也挡掉。
                     if (VbaBuiltins.IsBuiltin(w)) continue;
                     // `Set x = New Cls`：Cls 是**类名**（组件名），不是变量
-                    if (PrevWordIs(code, m, "New")) continue;
+                    if (PrevWordIs(code, scan.Index, "New")) continue;
                     // `&HFF` / `1E10`：名字其实是数字字面量的一部分
-                    if (IsAfterNumber(code, m)) continue;
+                    if (IsAfterNumber(code, scan.Index, scan.Length)) continue;
                     // 宿主全局对象（Range / Cells / ActiveSheet…）与宿主枚举
                     //   常量（vbYes / xlUp / msoTrue…）不是用户变量。除非本模块里
                     //   给这个名字赋过值（`range = 1`），否则不收 —— 这正是
@@ -744,7 +836,7 @@ namespace VbeComplete
                     if (w.Length < 2 && w[0] < 0x80 && !char.IsLetter(w[0]))
                         continue;
 
-                    bool host = LooksLikeHostObject(code, m);
+                    bool host = LooksLikeHostObject(code, scan.Index, scan.Length);
 
                     // 只被当函数调用过、从没当值用过的名字，不是"自动声明的
                     //   变量"（`Range("d2")` / `InputBox("x")`）。收进池子只会让宿主
@@ -780,9 +872,9 @@ namespace VbeComplete
         /// 只看紧邻的前一个非空白字符：是 `.` 就算成员，否则不算。
         /// 不追类型、不认大小写 —— 判据纯语法，绝不猜。
         /// </summary>
-        private static bool IsMemberAccess(string code, Match m)
+        private static bool IsMemberAccess(string code, int index, int length)
         {
-            int p = m.Index - 1;
+            int p = index - 1;
             while (p >= 0 && (code[p] == ' ' || code[p] == '\t')) p--;
             return p >= 0 && code[p] == '.';
         }
@@ -791,15 +883,15 @@ namespace VbeComplete
         /// 这个标识符是不是紧跟在 `As` 后面（= 类型名，不是值也不是调用）。
         /// 只看前一个词是不是 `As`，不做别的推断。
         /// </summary>
-        private static bool IsAfterAs(string code, Match m) => PrevWordIs(code, m, "As");
+        private static bool IsAfterAs(string code, int index, int length) => PrevWordIs(code, index, "As");
 
         /// <summary>标识符前面那个词是不是 <paramref name="word"/>（跳过空白）。</summary>
         /// 不用 `code.Substring(...)` 再比较 —— 一个标识符要问 5 次
         /// （As / Implements / GoTo / GoSub / Resume / New），2000 行模块就是几万次小串分配。
         /// 原地逐字符比，零分配。
-        private static bool PrevWordIs(string code, Match m, string word)
+        private static bool PrevWordIs(string code, int index, string word)
         {
-            int p = m.Index - 1;
+            int p = index - 1;
             while (p >= 0 && (code[p] == ' ' || code[p] == '\t')) p--;
             int e = p;
             while (p >= 0 && (char.IsLetterOrDigit(code[p]) || code[p] == '_')) p--;
@@ -815,14 +907,14 @@ namespace VbeComplete
         ///   * 前面是 `ReDim` / `Preserve` / `Let`；* 语句起点且括号配平后紧跟 `=`。
         /// `If arr(1) = 5 Then` 不算（前面有 If，不是语句起点）。
         /// </summary>
-        private static bool IsArrayLikeUse(string code, Match m)
+        private static bool IsArrayLikeUse(string code, int index, int length)
         {
-            if (PrevWordIs(code, m, "ReDim")) return true;
-            if (PrevWordIs(code, m, "Preserve")) return true;      // ReDim Preserve arr(10)
-            if (PrevWordIs(code, m, "Let")) return true;           // Let arr(1) = 5
-            if (!IsAtStatementStart(code, m)) return false;
+            if (PrevWordIs(code, index, "ReDim")) return true;
+            if (PrevWordIs(code, index, "Preserve")) return true;      // ReDim Preserve arr(10)
+            if (PrevWordIs(code, index, "Let")) return true;           // Let arr(1) = 5
+            if (!IsAtStatementStart(code, index, length)) return false;
 
-            int after = m.Index + m.Length;
+            int after = index + length;
             while (after < code.Length && (code[after] == ' ' || code[after] == '\t')) after++;
             if (after >= code.Length || code[after] != '(') return false;
 
@@ -845,9 +937,9 @@ namespace VbeComplete
         /// `名字:` 后面再没有别的内容 —— 这是 VBA 的**行标签定义**（`错误处理:`），
         /// 不是变量。`Select Case` 的 `Case 1:` 之类不受影响（1 不是标识符）。
         /// </summary>
-        private static bool IsLabelDefinition(string code, Match m)
+        private static bool IsLabelDefinition(string code, int index, int length)
         {
-            int after = m.Index + m.Length;
+            int after = index + length;
             while (after < code.Length && (code[after] == ' ' || code[after] == '\t')) after++;
             if (after >= code.Length || code[after] != ':') return false;
             // 冒号后面必须什么都没有（不 `Substring(after+1).Trim()`：每次都会分配一个串）
@@ -861,9 +953,9 @@ namespace VbeComplete
         /// 与行标签 `名字:` 的区别就是多了一个等号（
         /// `_usage_candidates` 里"后面跟 `(` 或 `:` 都跳过"那条）。
         /// </summary>
-        private static bool IsNamedArg(string code, Match m)
+        private static bool IsNamedArg(string code, int index, int length)
         {
-            int after = m.Index + m.Length;
+            int after = index + length;
             while (after < code.Length && (code[after] == ' ' || code[after] == '\t')) after++;
             return after + 1 < code.Length && code[after] == ':' && code[after + 1] == '=';
         }
@@ -872,18 +964,18 @@ namespace VbeComplete
         /// 这个名字是不是数字字面量的一部分：`&HFF` 的 `HFF`、`1E10` 的 `E10`。
         /// 只看前一个字符（`&` 或数字），不做进制的额外推断。
         /// </summary>
-        private static bool IsAfterNumber(string code, Match m)
+        private static bool IsAfterNumber(string code, int index, int length)
         {
-            int p = m.Index - 1;
+            int p = index - 1;
             if (p < 0) return false;
             char c = code[p];
             return char.IsDigit(c) || c == '&';
         }
 
         /// <summary>这个标识符前面（到行首或冒号为止）只有空白吗 —— 即它在语句起点。</summary>
-        private static bool IsAtStatementStart(string code, Match m)
+        private static bool IsAtStatementStart(string code, int index, int length)
         {
-            for (int i = m.Index - 1; i >= 0; i--)
+            for (int i = index - 1; i >= 0; i--)
             {
                 char c = code[i];
                 if (c == ' ' || c == '\t') continue;
@@ -896,9 +988,9 @@ namespace VbeComplete
         /// 这个标识符后面是不是紧跟 `(`（= 被当成函数/过程调用）。只跳空白，不做类型推断。
         /// 与 LooksLikeHostObject 的分工：那边看"后面跟点号"（对象），这边看"后面跟括号"（调用）。
         /// </summary>
-        private static bool FollowedByParen(string code, Match m)
+        private static bool FollowedByParen(string code, int index, int length)
         {
-            int after = m.Index + m.Length;
+            int after = index + length;
             while (after < code.Length && (code[after] == ' ' || code[after] == '\t')) after++;
             return after < code.Length && code[after] == '(';
         }
@@ -908,9 +1000,9 @@ namespace VbeComplete
         /// ★不认"前面是 Set" —— `Set x = ...` 的 x 是被赋值的变量，没 Dim 就是编译错误。
         /// 不做类型推断，拿不准按普通自由标识符处理。
         /// </summary>
-        private static bool LooksLikeHostObject(string code, Match m)
+        private static bool LooksLikeHostObject(string code, int index, int length)
         {
-            int after = m.Index + m.Length;
+            int after = index + length;
             while (after < code.Length && (code[after] == ' ' || code[after] == '\t')) after++;
             return after < code.Length && code[after] == '.';
         }
@@ -966,6 +1058,19 @@ namespace VbeComplete
         {
             if (string.IsNullOrEmpty(name)) return "";
             return name.TrimEnd('%', '&', '!', '#', '@', '$').Trim();
+        }
+
+        /// <summary>同上，但直接从行文本上切：省掉 Match.Value 那一步。</summary>
+        private static string Clean(string code, int index, int length)
+        {
+            int end = index + length;
+            while (end > index)
+            {
+                char c = code[end - 1];
+                if (c == '%' || c == '&' || c == '!' || c == '#' || c == '@' || c == '$') end--;
+                else break;
+            }
+            return end > index ? code.Substring(index, end - index) : "";
         }
 
         /// <summary>

@@ -88,15 +88,33 @@ namespace VbeComplete
         public static string[] SplitLines(string text)
         {
             if (text == null) return Array.Empty<string>();
-            string t = text.Replace("\r\n", "\n").Replace('\r', '\n');
-            // 末尾的换行会切出一个空元素，VBE 的 CountOfLines 也算这一行，保留
-            return t.Split('\n');
+            // 单遍切行：CRLF / LF / CR 都算分隔符。原来先做两次全文替换再 Split ——
+            //   一个 77KB 的模块为此白拷两遍整串（154KB 垃圾 / 次解析）。
+            // 末尾的换行会切出一个空元素，VBE 的 CountOfLines 也算这一行，保留。
+            var list = new List<string>();
+            int n = text.Length;
+            int start = 0;
+            for (int i = 0; i < n; i++)
+            {
+                char c = text[i];
+                if (c != '\n' && c != '\r') continue;
+                list.Add(text.Substring(start, i - start));
+                if (c == '\r' && i + 1 < n && text[i + 1] == '\n') i++;
+                start = i + 1;
+            }
+            list.Add(text.Substring(start, n - start));
+            return list.ToArray();
         }
 
         /// <summary>去掉注释与字符串内容，只留"代码形状"的部分。</summary>
         public static string CodeOnly(string line)
         {
             if (string.IsNullOrEmpty(line)) return "";
+            // 绝大多数行既没有字符串、也没有注释 —— 那 CodeOnly 就是原文，直接返回，
+            //   省掉每行一个 StringBuilder + 一个等长字符串（3000 行模块 = 3000 次分配）。
+            if (line.IndexOf('"') < 0 && line.IndexOf('\'') < 0 &&
+                line.IndexOf("Rem", StringComparison.OrdinalIgnoreCase) < 0)
+                return line;
             var sb = new StringBuilder(line.Length);
             bool inStr = false;
             bool stmtStart = true;              // 行首算语句起点

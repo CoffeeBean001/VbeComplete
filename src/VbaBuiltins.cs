@@ -17,6 +17,9 @@ namespace VbeComplete
         /// <summary>内建函数 / 内建类型总开关，语义同 <see cref="EnableKeywords"/>。</summary>
         public static bool EnableBuiltins => Settings.Flag("VBA_BUILTINS", true);
 
+        // 三张表的并集。"这个词算不算内建"是热路径（解析一个模块要问几万次、
+        //   每批候选还要问一遍），一次哈希查表胜过三次。
+        private static readonly HashSet<string> _all = Mk();
         private static readonly HashSet<string> _kw = Mk();
         private static readonly HashSet<string> _kwSpace = Mk();
         private static readonly HashSet<string> _funcs = Mk();
@@ -37,6 +40,7 @@ namespace VbeComplete
         private static void ApplySeed()
         {
             _kw.Clear(); _kwSpace.Clear(); _funcs.Clear(); _types.Clear(); _parens.Clear();
+            _all.Clear();
             foreach (var n in BuiltinTables.Keywords)
             {
                 _kw.Add(n);
@@ -48,6 +52,10 @@ namespace VbeComplete
                 _parens.Add(n);
             }
             foreach (var n in BuiltinTables.TypeNames) _types.Add(n);
+
+            foreach (var n in _kw) _all.Add(n);
+            foreach (var n in _funcs) _all.Add(n);
+            foreach (var n in _types) _all.Add(n);
         }
 
         /// <summary>
@@ -57,6 +65,7 @@ namespace VbeComplete
             IEnumerable<KeyValuePair<string, string>> functions, HashSet<string> wantParens)
         {
             _kw.Clear(); _kwSpace.Clear(); _funcs.Clear(); _types.Clear(); _parens.Clear();
+            _all.Clear();
 
             if (keywords != null)
                 foreach (var kv in keywords)
@@ -76,6 +85,10 @@ namespace VbeComplete
                 }
 
             if (wantParens != null) foreach (var w in wantParens) if (!string.IsNullOrEmpty(w)) _parens.Add(w);
+
+            foreach (var n in _kw) _all.Add(n);
+            foreach (var n in _funcs) _all.Add(n);
+            foreach (var n in _types) _all.Add(n);
         }
 
         public static bool IsBuiltinFunction(string name) =>
@@ -89,7 +102,7 @@ namespace VbeComplete
 
         /// <summary>这个词算不算"内建词汇"（排序时用来把用户自己的名字排前面）。</summary>
         public static bool IsBuiltin(string name) =>
-            IsKeyword(name) || IsBuiltinFunction(name) || IsBuiltinType(name);
+            !string.IsNullOrEmpty(name) && _all.Contains(name);
 
         /// <summary>补全后要不要跟一个空格（以词库的 wants_space 为准）。</summary>
         public static bool KeywordWantsSpace(string name) =>

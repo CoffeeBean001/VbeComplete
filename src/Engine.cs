@@ -86,6 +86,12 @@ namespace VbeComplete
         private HashSet<string> _typeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private string _poolKey;
 
+        // 档位表（名字 → 4/3/2）只取决于"池子是哪一版 + 当前在哪个过程里"。
+        //   打字过程中这两样都不变，而每次按键都重建一张全工程字典纯属白费
+        //   （7 个模块 43µs / 49KB 垃圾）。键与池子同源，池子一换它自动失效。
+        private Dictionary<string, int> _ranks;
+        private string _ranksKey;
+
         // 刚按 Tab 确认过的那个词。同一行、同一个词不再提示自己 ——
         // 口径：按完 Tab 意味着本次录入完成，不要再匹配提示。
         private string _acceptedWord;
@@ -159,23 +165,64 @@ namespace VbeComplete
             //   过程中（m → ms → msg）这三样一模一样 ⇒ 池子不重建；一旦词打完/换了位置/
             //   别处改了代码，键就变。行号与词起点也带上：它们只在"换词"时变，
             //   带着不放只会多重算一次，绝不会漏算。
-            string key = (moduleName ?? "") + "|" + sig + "|" + blankLine + ":" + blankStart +
+            string key = "h|" + (moduleName ?? "") + "|" + sig + "|" + blankLine + ":" + blankStart +
                          "|" + PoolHash(moduleText, blankLine, blankStart, blankToken);
             if (_poolNames.Count > 0 && _poolKey == key) return;
+            BuildPool(key, moduleName ?? "", moduleText, blankLine, blankStart, blankToken, others);
+        }
 
+        /// <summary>
+        /// 触发路径用的重载：**先算键，键没变就一个字节都不读**。
+        /// <para>键来自后端维护的"逐行指纹异或"（换掉正在输入那一行即可算出），
+        /// 于是每敲一个键既不拼整模块全文（3000 行 = 64µs + 150KB 垃圾），
+        /// 也不用再扫一遍全文算哈希（52µs）。真要重建时才去取全文。</para>
+        /// </summary>
+        private void EnsurePool(string moduleName, Snapshot snap, int wordStart, string word)
+        {
+            int sig = 0;
+            List<ModuleScope> others = null;
+            if (Backend != null) others = Backend.ProjectScopes(out sig);
+
+            string key = StampKey(moduleName, snap, sig, wordStart, word);
+            if (key != null && _poolNames.Count > 0 && _poolKey == key) return;
+
+            // 走到这里才真的要文本。★取完再算一次指纹：换行 / 粘贴会顺手把全文重读一遍，
+            //   指纹已经跟着换了；还拿取文本之前那个键去建池，下一个键又会"键变了"
+            //   再重建一次（白解析一遍）。
+            string text = Backend?.ModuleText();
+            string key2 = StampKey(moduleName, snap, sig, wordStart, word);
+            if (key2 != null) key = key2;
+            else if (key == null)
+                key = "h|" + (moduleName ?? "") + "|" + sig + "|" + snap.Line + ":" + wordStart +
+                      "|" + PoolHash(text, snap.Line, wordStart, word);
+            BuildPool(key, moduleName ?? "", text, snap.Line, wordStart, word, others);
+        }
+
+        /// <summary>
+        /// 内容指纹版的池子键；后端给不出指纹（没有逐行缓存 / 模块对不上）时返回 null，
+        /// 调用方退回"扫全文算哈希"。
+        /// </summary>
+        private string StampKey(string moduleName, Snapshot snap, int sig, int wordStart, string word)
+        {
+            if (Backend == null) return null;
+            if (!Backend.TryContentStamp(snap, wordStart, word, out ulong stamp, out int count)) return null;
+            return "s|" + (moduleName ?? "") + "|" + sig + "|" + snap.Line + ":" + wordStart +
+                   "|" + count + ":" + stamp.ToString("X");
+        }
+
+        private void BuildPool(string key, string moduleName, string moduleText,
+            int blankLine, int blankStart, string blankToken, List<ModuleScope> others)
+        {
             var scopes = new List<ModuleScope>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             _procKinds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             _typeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            // 1) 当前模块：用传进来的文本（最新鲜），不吃缓存；先把半截词挖掉
+            // 1) 当前模块：用传进来的文本（最新鲜），不吃缓存；解析时顺手把半截词挖掉
             ModuleScope cur = null;
             if (moduleText != null)
             {
-                string parsed = !string.IsNullOrEmpty(blankToken)
-                    ? Rules.BlankToken(moduleText, blankLine, blankStart, blankToken)
-                    : moduleText;
-                cur = Scope.Analyze(moduleName ?? "", parsed);
+                cur = Scope.Analyze(moduleName ?? "", moduleText, blankLine, blankStart, blankToken);
                 // Analyze 出来的新对象没有组件类型（默认 0 = 未知），而"这个模块是
                 //   标准模块还是类模块"决定了 Property / Me 该不该提示。缓存里同名的那个
                 //   是 ProjectScopes 给的，类型已经填好 —— 抄过来。抄不到就保持未知（不过滤）。
@@ -278,7 +325,7 @@ namespace VbeComplete
         /// <para>为什么要忽略正在输入的词：那个词在解析前被挖成空格，池子里本来就不该有它；
         /// 忽略之后 m → ms → msg 三步的键完全一样 ⇒ 只解析一次。</para>
         /// <para>措词上"要挖的位置"先按 (行, 列) 定位，再核对那一段确实就是这个词
-        /// （与 <see cref="Rules.BlankToken"/> 同一条判据）—— 对不上就不挖，宁可多重算一次，
+        /// （与 <see cref="Rules.BlankTokenInLine"/> 同一条判据）—— 对不上就不挖，宁可多重算一次，
         /// 也不能让键漏掉真实代码。</para>
         /// </summary>
         private static ulong PoolHash(string text, int blankLine, int blankStart, string blankToken)
@@ -336,6 +383,15 @@ namespace VbeComplete
 
 
         /// <summary>把每个名字折算成"作用域档位"，key 为小写名。</summary>
+        private Dictionary<string, int> Ranks(string curModule, string curProc)
+        {
+            string key = (_poolKey ?? "") + "|" + (curProc ?? "");
+            if (_ranks != null && string.Equals(_ranksKey, key, StringComparison.Ordinal)) return _ranks;
+            _ranks = BuildRankMap(curModule, curProc);
+            _ranksKey = key;
+            return _ranks;
+        }
+
         private Dictionary<string, int> BuildRankMap(string curModule, string curProc)
         {
             var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -368,6 +424,8 @@ namespace VbeComplete
         {
             _poolKey = null;
             _poolNames.Clear();
+            _ranks = null;
+            _ranksKey = null;
         }
 
         // ------------------------------------------------------------------
@@ -445,8 +503,7 @@ namespace VbeComplete
                 return false;
             }
 
-            string text = Backend?.ModuleText();
-            EnsurePool(snap.Module, text, snap.Line, wordStart, word);
+            EnsurePool(snap.Module, snap, wordStart, word);
 
             // `Type` / `Enum` 块里的**成员名**也是造新名字（`Name As Long` / `clRed = 1`）——
             //   把 `student2` 补成 `student2 = 1` 就是一条同名声明。块的行范围由解析器给，
@@ -509,7 +566,7 @@ namespace VbeComplete
             //   函数体里冒出 Private）。两个事实就够：这个模块是什么种类、
             //   光标在不在某个过程体内。拿不准时（类型未知 / 解析不到过程）一律放行。
             string curProc = ProcOf(snap);
-            var ranks = BuildRankMap(snap.Module, curProc);
+            var ranks = Ranks(snap.Module, curProc);
             var modKind = Rules.KindOfComponent(ComponentTypeOf(snap.Module));
             // 过程声明头那一行是**模块级**位置 —— ProcOfLine 把 StartLine 也算进
             //   过程体（形参 / 局部变量作用域要用），直接拿它当 inProc 会把 Private /
@@ -624,7 +681,7 @@ namespace VbeComplete
             //   ⇒ PrefixIsResolved 认为"打全了" ⇒ 窗口刚算出来就被 HideOnComplete 收掉，
             //   用户看到的是"没提示"。打一个字母还没到"确认完毕"的阶段。
             _wordComplete = word.Length > 1 &&
-                            Rules.PrefixIsResolved(word, hits.Select(x => x.Name).ToList());
+                            Rules.PrefixIsResolved(word, hits, static (Candidate c) => c.Name);
 
             if (!manual && HideOnComplete && _wordComplete)
             {
