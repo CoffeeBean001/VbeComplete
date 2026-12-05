@@ -16,9 +16,6 @@ namespace VbeComplete
         /// <summary>输入的括号 / 引号自动配对。</summary>
         public static bool NoAutoPair => Settings.Flag("NO_AUTOPAIR", false);
 
-        /// <summary>中文标点也一起配对。</summary>
-        public static bool NoImePunct => Settings.Flag("NO_IME_PUNCT", false);
-
         /// <summary>回车自动缩进。</summary>
         public static bool NoEnterIndent => Settings.Flag("NO_ENTER_INDENT", false);
 

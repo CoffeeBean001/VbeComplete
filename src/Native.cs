@@ -608,10 +608,13 @@ namespace VbeComplete
             catch { return -1; }
         }
 
-        /// <summary>此刻敲出来的标点是不是全角中文标点（必须在中文模式 + 中文标点/全角）。</summary>
+        /// <summary>
+        /// 此刻敲出来的标点是不是全角中文标点（必须在中文模式 + 中文标点/全角）。
+        /// ★这里没有开关：输入法什么档就补什么档。曾经有个"强制半角"的选项，一勾上，
+        ///   中文标点档下敲 Shift+9 也被换成半角 `()`，等于中文标点彻底打不出来。
+        /// </summary>
         public static bool ImeFullwidthPunct(IntPtr hwnd)
         {
-            if (Switches.NoImePunct) return false;
             int m = ImeConversionMode(hwnd);
             if (m < 0) return false;
             return (m & IME_CMODE_NATIVE) != 0 &&

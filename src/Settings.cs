@@ -268,8 +268,8 @@ namespace VbeComplete
             {
                 // 配置快照缓存。Raw() 一次要打两次 Environment.GetEnvironmentVariable
                 //   （实测未命中 ~1.1µs/次），而热路径上问得很勤：Engine 建池子时
-                //   **每个候选**都要问一次 NO_FORM_CTL，Native 每按一次键都要问一次
-                //   NO_IME_PUNCT —— 200 个候选就是 400 次环境变量 API ≈ 0.44ms/键，纯白扔。
+                //   **每个候选**都要问一次 NO_FORM_CTL，钩子每吞一次 Shift 组合键也要
+                //   问一次 NO_AUTOPAIR —— 200 个候选就是 400 次环境变量 API ≈ 0.44ms/键，纯白扔。
                 //   现在缓存住；改 ini（Load）或改环境变量（SetEnv）时立刻作废，
                 //   另有 1 秒 TTL 兜底（万一有谁绕过 SetEnv 改了环境变量，最多陈旧 1 秒）。
                 long now = Environment.TickCount64;
