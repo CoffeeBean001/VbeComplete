@@ -111,7 +111,7 @@ namespace VbeComplete
         private static readonly Regex ReDeclHead = new Regex(
             @"^[ \t]*(?:" +
             @"(?:(?:Public|Private|Friend|Global|Static)[ \t]+)*" +
-            @"(?:Dim|Const|ReDim|WithEvents|Sub|Function|Property|Declare|Event|Enum|Type)\b" +
+            @"(?:Dim|#?Const|ReDim|WithEvents|Sub|Function|Property|Declare|Event|Enum|Type)\b" +
             @"|(?:Public|Private|Friend|Global|Static)[ \t]+" +
             @"(?!(?:Sub|Function|Property|Declare|Event|Enum|Type|Const|Dim|ReDim|WithEvents)\b)" +
             @")",
@@ -159,8 +159,11 @@ namespace VbeComplete
             string seg = line.Substring(segStart, segEnd - segStart);
             if (!ReDeclHead.IsMatch(seg)) return false;
 
-            // `Const PI = 3.14` 的值位置不是名字位置，也不是类型位置
-            if (Regex.IsMatch(seg, @"\bConst\b.*=", RegexOptions.IgnoreCase)) return false;
+            // `Const PI = 3.14` 的值位置不是名字位置，也不是类型位置。但 `Const PI = 3.14, TAU|`
+            //   逗号后面又在造新名字 —— 只看"有没有 = "会把整条语句一起放行，
+            //   `TAU` 那一格于是又漏出全部既有名字。按最后一个逗号分段判。
+            if (Regex.IsMatch(seg, @"\bConst\b.*=", RegexOptions.IgnoreCase) &&
+                !NewDeclaratorAfterComma(seg)) return false;
 
             // `ReDim` 整条都不是"造新名字"—— 名字是既有数组（`ReDim Preserve arr`），
             //   括号里是上界表达式（`ReDim arr(0 To n)`），后面还可能跟 `, brr(0 To m)`。
@@ -287,19 +290,28 @@ namespace VbeComplete
         private static readonly string[] AfterPtrSafe = { "Sub", "Function" };
         /// <summary>语句头孤零零一个 `Preserve` —— 它只可能是 `ReDim Preserve` 的残缺态。</summary>
         private static readonly string[] AfterPreserveHead = { "ReDim" };
+        /// <summary>`With` 后面唯一还能出现的关键字（`With New Collection`）。</summary>
+        private static readonly string[] AfterWith = { "New" };
+        /// <summary>`On s|` 只可能是 `On Error`（`On i GoSub` 的老式计算跳转照留名字）。</summary>
+        private static readonly string[] AfterOn = { "Error" };
+        /// <summary>`On Error Go|` 只可能是 `GoTo`。</summary>
+        private static readonly string[] AfterGo = { "GoTo" };
 
-        /// <summary>光标前那个词后面这个位置**允许出现什么**（三态，见 DeclSlotOf）。</summary>
+        /// <summary>光标前那个词后面这个位置**允许出现什么**（四态，见 DeclSlotOf）。</summary>
         public enum DeclSlot
         {
             /// <summary>不是"关键字 + 空一格"的位置 —— 什么都不用收窄。</summary>
             None = 0,
             /// <summary>封闭的关键字集，**而且名字也不该出现**：`End Su|` 只可能是 Sub/Function，
-            /// `Preserve re|` 只可能是 ReDim，`On Error Go|` 后面不可能是变量；`Private s|`
-            /// 是在造一个新名字，既有变量名摆出来只会诱导同名声明。</summary>
+            /// `Preserve re|` 只可能是 ReDim，`GoTo |` 后面是标签（标签根本不在候选池里）；
+            /// `Private s|` 是在造一个新名字，既有变量名摆出来只会诱导同名声明。</summary>
             KeywordsOnly,
             /// <summary>关键字集（可以是空集 = 一个关键字都不许），但名字**照留**：
-            /// `ReDim arr|` 是既有数组名，`For i = 1 To|` 的 `i` 是既有变量。</summary>
+            /// `ReDim arr|` 是既有数组名，`Next i|` 是循环用过的变量。</summary>
             KeywordsAndNames,
+            /// <summary>只有模块名合法（`Implements IFoo`）。名字里凡是在本模块声明过的
+            /// —— 变量 / 过程 / 类型 / 枚举 —— 按 Tab 补进去都是一行红的代码。</summary>
+            ComponentNamesOnly,
         }
 
         /// <summary>
@@ -312,15 +324,21 @@ namespace VbeComplete
             DeclSlotOf(line, wordStartCol, out string[] kw) == DeclSlot.None ? null : kw;
 
         /// <summary>
-        /// 光标前那个词后面允许出现什么：None（不限）/ KeywordsOnly / KeywordsAndNames。
-        /// keywords 与返回值配套（None → null，其余给白名单，空数组 = 一个关键字都不许）。
+        /// 光标前那个词后面允许出现什么：None（不限）/ KeywordsOnly / KeywordsAndNames /
+        /// ComponentNamesOnly。keywords 与返回值配套（None → null，其余给白名单，
+        /// 空数组 = 一个关键字都不许）。
         /// </summary>
         /// <remarks>
-        /// ★按 VBA 语法逐个核过，别凭手感改。名字还合法的只有：`ReDim [Preserve] arr`
-        ///   （命名既有数组）、`For i = 1 To`（循环用既有变量）。其余一律连名字都不许出：
-        ///   `Private` / `Public` 这几个是**造新名字**、End / Exit /
-        ///   Option / Do / Loop / Resume / Select / Property / Declare / PtrSafe / On Error /
-        ///   语句头的 Preserve。`Case` 后面是表达式，整条不设限。
+        /// ★按 VBA 语法逐个核过，别凭手感改。分三类：
+        ///   ① **造新名字**的位置，名字一律不给：Private / Public / Static 这些修饰符、
+        ///      Dim / Const / #Const / Event / Type / Enum / WithEvents 之后、Implements 之后
+        ///      （只给模块名）。摆出既有名字只会诱导同名声明。
+        ///   ② **纯语法**位置，只给关键字：End / Exit / Option / Do / Loop / Resume / Select /
+        ///      Property / Declare / PtrSafe / On Error / On Error Go / GoTo / GoSub / Attribute。
+        ///      GoTo / GoSub 后面是标签，标签不在池子里 ⇒ 一条都给不出（窗口自动收掉）。
+        ///   ③ **后面只能跟名字**的位置，关键字全剔、名字照留：ReDim、Next、Erase、
+        ///      RaiseEvent、With（多一个 New）、Set、Let、Call、For Each。
+        ///   表达式位置（If / Case / While / Until / Then / Else / 等号右边）整个不设限。
         /// </remarks>
         public static DeclSlot DeclSlotOf(string line, int wordStartCol, out string[] keywords)
         {
@@ -383,6 +401,49 @@ namespace VbeComplete
                 // `Case` 后面是表达式（`Case vbYes`、`Case Chr(65)`、`Case 1, 2`），
                 // 只有 Else / Is 是关键字 —— 按封闭集合过滤会把 vbYes 这类常量全滤掉。
                 case "case": return DeclSlot.None;
+                // ---- 后面只能跟名字：关键字一律是噪音，名字照留 ----
+                //   `Next i|` / `Erase arrData|` / `RaiseEvent Changed|` / `Set obj|` /
+                //   `Call helper|` / `Let x|`。这些位置按 Tab 补进去一个关键字都是废行。
+                case "next": case "erase": case "raiseevent": case "let":
+                case "set": case "call":
+                    if (!atHead) return DeclSlot.None;
+                    keywords = NoKeywords;
+                    return DeclSlot.KeywordsAndNames;
+                // `With New Collection` 是 `With` 后面唯一的关键字
+                case "with":
+                    if (!atHead) return DeclSlot.None;
+                    keywords = AfterWith;
+                    return DeclSlot.KeywordsAndNames;
+                // `For Each o|`：`Each` 只跟在 `For` 后面，后面只能跟循环变量
+                case "each":
+                    if (!SameWord(head, "for")) return DeclSlot.None;
+                    keywords = NoKeywords;
+                    return DeclSlot.KeywordsAndNames;
+                // `GoTo` / `GoSub` 后面是**标签**。标签不在候选池里（它不进 Decls），
+                //   所以这一格一条候选都给不出 —— 窗口自动收掉，比塞三十个变量名强。
+                case "goto": case "gosub":
+                    keywords = NoKeywords;
+                    return DeclSlot.KeywordsOnly;
+                // `On Error Go|` 只可能是 GoTo（`On Error GoTo 0` 里的 0 也不是名字）
+                case "go":
+                    if (!SameWord(head, "On Error")) return DeclSlot.None;
+                    keywords = AfterGo;
+                    return DeclSlot.KeywordsOnly;
+                // `On s|` 只可能是 Error；`On i GoSub` 那种计算跳转后面还要变量，名字照留
+                case "on":
+                    if (!atHead) return DeclSlot.None;
+                    keywords = AfterOn;
+                    return DeclSlot.KeywordsAndNames;
+                // `Implements IFoo` 后面只可能是类模块名 —— 变量 / 类型 / 过程补进去都编译不过
+                case "implements":
+                    if (!atHead) return DeclSlot.None;
+                    keywords = NoKeywords;
+                    return DeclSlot.ComponentNamesOnly;
+                // `Attribute VB_Name = "..."`：属性名不在池子里，干脆一条都不给
+                case "attribute":
+                    if (!atHead) return DeclSlot.None;
+                    keywords = NoKeywords;
+                    return DeclSlot.KeywordsOnly;
                 // 以下都是"后面只可能是关键字"的纯语法位置，名字一律不合法
                 case "property":
                     if (!atHead) return DeclSlot.None;
@@ -403,7 +464,8 @@ namespace VbeComplete
                     if (!atHead) return DeclSlot.None;
                     keywords = AfterWhileUntil; return DeclSlot.KeywordsOnly;
                 case "resume":
-                    if (!atHead) return DeclSlot.None;
+                    // `On Error Resume Next` 的 Resume 不是语句头
+                    if (!atHead && !SameWord(head, "On Error")) return DeclSlot.None;
                     keywords = AfterResume; return DeclSlot.KeywordsOnly;
                 case "select":
                     if (!atHead) return DeclSlot.None;
@@ -641,6 +703,62 @@ namespace VbeComplete
                 if (++seen == k) return i + 2;   // 落在第 k 个非空白字符**后面**
             }
             return newText.Length + 1;           // 新文本更短：落到行尾
+        }
+
+        /// <summary>
+        /// `seg` 里最后一个**括号外**的逗号之后是不是又起了一段"名字"（没有等号）。
+        /// 用来分开 `Const PI = 3.14, TAU|`（在造新名字）与 `Const PI = 3.1|`（在写值）。
+        /// </summary>
+        private static bool NewDeclaratorAfterComma(string seg)
+        {
+            int depth = 0, lastComma = -1, lastEq = -1;
+            bool inStr = false;
+            for (int i = 0; i < seg.Length; i++)
+            {
+                char c = seg[i];
+                if (c == '"')
+                {
+                    if (inStr && i + 1 < seg.Length && seg[i + 1] == '"') { i++; continue; }
+                    inStr = !inStr;
+                    continue;
+                }
+                if (inStr) continue;
+                if (c == '(') depth++;
+                else if (c == ')') depth--;
+                else if (depth > 0) continue;
+                else if (c == ',') lastComma = i;
+                else if (c == '=') lastEq = i;
+            }
+            return lastComma > lastEq;
+        }
+
+        /// <summary>
+        /// 光标所在语句段里有没有**括号外的等号**。用来分开"这一格是造新名字"与
+        /// "这一格是写表达式"：`clRed|` 没有等号（成员名），`clRed = vbRed|` 有（常量表达式）。
+        /// ★按语句段判而不是整行：`A_ = 1: B_|` 是同一行里的两个成员，整行的等号不算。
+        /// </summary>
+        public static bool HasTopLevelEquals(string line, int endCol)
+        {
+            if (string.IsNullOrEmpty(line)) return false;
+            int end = Math.Max(0, Math.Min(endCol, line.Length));
+            int start = StatementStart(line, end);
+            int depth = 0;
+            bool inStr = false;
+            for (int i = start; i < end; i++)
+            {
+                char c = line[i];
+                if (c == '"')
+                {
+                    if (inStr && i + 1 < end && line[i + 1] == '"') { i++; continue; }
+                    inStr = !inStr;
+                    continue;
+                }
+                if (inStr) continue;
+                if (c == '(') depth++;
+                else if (c == ')') depth--;
+                else if (depth == 0 && c == '=') return true;
+            }
+            return false;
         }
 
         /// <summary>

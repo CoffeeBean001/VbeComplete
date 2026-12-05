@@ -27,6 +27,22 @@ namespace VbeComplete
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> TypeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public List<Decl> Decls = new List<Decl>();
+        /// <summary>
+        /// `Type` / `Enum` 块的**行范围**（1-based，含头行，不含 `End` 行）。
+        /// <para>块里的成员名（`Name As Long` / `clRed = 1`）是**造新名字**，和
+        /// `Dim x` 是同一类位置：把既有变量补进去就成了同名声明（VBA 报"当前范围内
+        /// 二义性名称"）。行范围只在这里记一次，补全时按行号判就行。</para>
+        /// </summary>
+        public readonly List<(int From, int To)> MemberBlocks = new List<(int From, int To)>();
+
+        /// <summary>这一行是不是落在某个 `Type` / `Enum` 块的体内。</summary>
+        public bool InMemberBlock(int line1)
+        {
+            foreach (var b in MemberBlocks)
+                if (line1 >= b.From && line1 <= b.To) return true;
+            return false;
+        }
+
         /// <summary>引用过、但没在本模块声明过的名字（隐式变量 / 宿主对象 / 控件）。
         /// 档位给 2：能用，但不如真声明过的名字靠前。
         /// ★模块里有 `Option Explicit` 时这一组会大幅收窄：出现过 `名字.` 或
@@ -179,6 +195,11 @@ namespace VbeComplete
 
         private static readonly Regex ReEndProc = new Regex(
             @"^[ \t]*End[ \t]+(?:Sub|Function|Property)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>`Event Foo(ByVal n As Long)` 的声明头（只取事件名）。</summary>
+        private static readonly Regex ReEventHead = new Regex(
+            @"^[ \t]*(?:(Public|Private|Friend)[ \t]+)?Event[ \t]+(" + Id + ")",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         /// <summary>
@@ -335,6 +356,7 @@ namespace VbeComplete
             var localNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             bool inTypeBlock = false;
+            int typeBlockStart = 0;
             string typeOwner = null;
             bool typePrivate = false;
             bool typeIsEnum = false;
@@ -364,7 +386,10 @@ namespace VbeComplete
                     var tm = ReTypeHead.Match(code);
                     if (tm.Success)
                     {
+                        // 上一个块没写 `End Type` 就开了新块：按新块开头截断，别把范围算穿
+                        if (inTypeBlock) ms.MemberBlocks.Add((typeBlockStart, ln - 1));
                         inTypeBlock = true;
+                        typeBlockStart = ln;
                         typeOwner = tm.Groups[3].Value;
                         typeIsEnum = tm.Groups[2].Value.Equals("Enum", StringComparison.OrdinalIgnoreCase);
                         typePrivate = tm.Groups[1].Success &&
@@ -381,7 +406,15 @@ namespace VbeComplete
                 }
                 if (inTypeBlock)
                 {
-                    if (ReEndType.IsMatch(code)) { inTypeBlock = false; typeOwner = null; continue; }
+                    if (ReEndType.IsMatch(code))
+                    {
+                        // 范围到 `End` 行的**上一行**为止：`End Ty|` 那一行是关键字位置
+                        //   （要给 Type / Enum），不能被当成成员名区。
+                        ms.MemberBlocks.Add((typeBlockStart, ln - 1));
+                        inTypeBlock = false;
+                        typeOwner = null;
+                        continue;
+                    }
                     // 成员：`Name As Long` / `Name = 1`。一行可以用 `:` 写多个 ——
                     //   Enum 里极常见（`A_ = 1: B_: C_`），只认行首会把 `B_`/`C_` 漏成自由标识符。
                     foreach (string seg in code.Split(':'))
@@ -403,6 +436,26 @@ namespace VbeComplete
                 }
 
                 string procKey = owner[ln];
+
+                // ---- Event 声明：`RaiseEvent Changed|` 的候选只有这一个来源 ----
+                //   事件名是模块成员，不声明进 Decls 的话那一格一条候选都给不出。
+                if (fw == "event" || fw == "public" || fw == "private" || fw == "friend")
+                {
+                    var em = ReEventHead.Match(code);
+                    if (em.Success)
+                    {
+                        string ev = Clean(em.Groups[2].Value);
+                        if (ev.Length > 0 && !VbaBuiltins.IsKeyword(ev))
+                            ms.Decls.Add(new Decl
+                            {
+                                Name = ev,
+                                Proc = null,
+                                IsPrivate = em.Groups[1].Success &&
+                                            em.Groups[1].Value.Equals("Private", StringComparison.OrdinalIgnoreCase),
+                            });
+                        continue;
+                    }
+                }
 
                 // ---- 过程头：参数是局部 ----
                 if (fw == "sub" || fw == "function" || fw == "property" || fw == "declare" ||

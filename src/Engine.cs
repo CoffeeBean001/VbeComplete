@@ -448,6 +448,16 @@ namespace VbeComplete
             string text = Backend?.ModuleText();
             EnsurePool(snap.Module, text, snap.Line, wordStart, word);
 
+            // `Type` / `Enum` 块里的**成员名**也是造新名字（`Name As Long` / `clRed = 1`）——
+            //   把 `student2` 补成 `student2 = 1` 就是一条同名声明。块的行范围由解析器给，
+            //   这里只判"是不是落在块体内 + 这一段还没有等号"（等号右边是常量表达式，
+            //   `clRed = vbRed` 那种位置名字照留）。
+            if (!manual && !DeclPopup && InMemberNameSlot(snap, line, caret))
+            {
+                Hide();
+                return false;
+            }
+
             // ---- `对象.` 位置（只剩 MEMBER_POPUP=1 和 Ctrl+Space 走得到）----
             // 能定出 `root` 的声明类型就按类型收窄到真成员；定不出来就照旧出
             // 全工程候选（同一口径：宁可给宽的，也不给"查到了类型但
@@ -475,9 +485,11 @@ namespace VbeComplete
 
             // ★声明关键字后面（`Private Fu|` / `Preserve re|`）只留该位置合法的东西：
             //   关键字位置只出关键字（不然 `Private P|` 会把 Public / Print 一起塞进来），
-            //   纯语法位置（End / Exit / On Error …）连名字也不合法。三态见 Rules.DeclSlotOf。
+            //   纯语法位置（End / Exit / GoTo …）连名字也不合法，`Implements` 后面只有
+            //   模块名。四态见 Rules.DeclSlotOf。
             string[] declFollow = null;
             bool declNamesBlocked = false;
+            bool declComponentsOnly = false;
             if (word.Length > 0)
             {
                 // 形参表里"一个新参数的开头"是独立的一格 —— 那里要的是
@@ -489,6 +501,7 @@ namespace VbeComplete
                     var slot = Rules.DeclSlotOf(line, wordStart, out declFollow);
                     if (slot == Rules.DeclSlot.None) declFollow = null;
                     declNamesBlocked = slot == Rules.DeclSlot.KeywordsOnly;
+                    declComponentsOnly = slot == Rules.DeclSlot.ComponentNamesOnly;
                 }
             }
 
@@ -536,6 +549,11 @@ namespace VbeComplete
                     if (isBuiltin && !Rules.InList(declFollow, name)) continue;
                     if (!isBuiltin && declNamesBlocked) continue;
                 }
+
+                // `Implements IFoo`：只有模块名合法。本模块声明过的名字（变量 / 过程 /
+                //   类型 / 枚举）补进去就是一行红的代码 —— 它们都在 _poolScoped 里，
+                //   模块名不在（组件名是最后一步单独并进池子的）。
+                if (declComponentsOnly && _poolScoped.Contains(name)) continue;
 
                 // 2~3 个字符的短输入，内建词汇只接受"首字母相同"的跳步命中：
                 //   ve -> VarType 可以；xl -> Explicit 不行（纯噪音）
@@ -665,6 +683,22 @@ namespace VbeComplete
                 if (string.Equals(ms.Module, module ?? "", StringComparison.OrdinalIgnoreCase))
                     return ms.ComponentType;
             return 0;
+        }
+
+        /// <summary>
+        /// 光标是不是停在 `Type` / `Enum` 块的**成员名**那一格。块体内的成员名是造新名字，
+        /// 但 `clRed = v|` 的等号右边是常量表达式（可以引用别的常量），不是同一格。
+        /// </summary>
+        private bool InMemberNameSlot(Snapshot snap, string line, int caret)
+        {
+            if (snap == null) return false;
+            foreach (var ms in _scopes)
+            {
+                if (!string.Equals(ms.Module, snap.Module ?? "", StringComparison.OrdinalIgnoreCase)) continue;
+                if (ms.MemberBlocks.Count == 0) return false;
+                return ms.InMemberBlock(snap.Line) && !Rules.HasTopLevelEquals(line, caret);
+            }
+            return false;
         }
 
         /// <summary>
