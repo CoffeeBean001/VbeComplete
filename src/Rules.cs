@@ -294,10 +294,11 @@ namespace VbeComplete
             /// <summary>不是"关键字 + 空一格"的位置 —— 什么都不用收窄。</summary>
             None = 0,
             /// <summary>封闭的关键字集，**而且名字也不该出现**：`End Su|` 只可能是 Sub/Function，
-            /// `Preserve re|` 只可能是 ReDim，`On Error Go|` 后面不可能是变量。</summary>
+            /// `Preserve re|` 只可能是 ReDim，`On Error Go|` 后面不可能是变量；`Private s|`
+            /// 是在造一个新名字，既有变量名摆出来只会诱导同名声明。</summary>
             KeywordsOnly,
             /// <summary>关键字集（可以是空集 = 一个关键字都不许），但名字**照留**：
-            /// `Private g|` 可以是裸声明，`ReDim arr|` 可以是既有数组名。</summary>
+            /// `ReDim arr|` 是既有数组名，`For i = 1 To|` 的 `i` 是既有变量。</summary>
             KeywordsAndNames,
         }
 
@@ -315,8 +316,9 @@ namespace VbeComplete
         /// keywords 与返回值配套（None → null，其余给白名单，空数组 = 一个关键字都不许）。
         /// </summary>
         /// <remarks>
-        /// ★按 VBA 语法逐个核过，别凭手感改。名字合法的只有：`Private gCount`（裸声明）、
-        ///   `ReDim [Preserve] arr`、`For i = 1 To`。其余一律连名字都不许出：End / Exit /
+        /// ★按 VBA 语法逐个核过，别凭手感改。名字还合法的只有：`ReDim [Preserve] arr`
+        ///   （命名既有数组）、`For i = 1 To`（循环用既有变量）。其余一律连名字都不许出：
+        ///   `Private` / `Public` 这几个是**造新名字**、End / Exit /
         ///   Option / Do / Loop / Resume / Select / Property / Declare / PtrSafe / On Error /
         ///   语句头的 Preserve。`Case` 后面是表达式，整条不设限。
         /// </remarks>
@@ -340,11 +342,14 @@ namespace VbeComplete
 
             switch (prev.ToLowerInvariant())
             {
-                // 这几个后面可以接关键字，也可以直接起一个裸声明（`Private gCount`）
+                // 这几个后面要么接关键字（`Private Sub`），要么起一个**新**名字
+                // （`Private gCount`）。新名字是"造词"，不是"用词" —— 把既有的变量 /
+                // 过程 / 组件名摆出来只会诱导用户写出同名声明（`Private student2` 再声明
+                // 一次），所以名字一律不给，只给关键字。见 KeywordsOnly 的说明。
                 case "private": case "public": case "friend": case "global": case "static":
                     if (!atHead) return DeclSlot.None;
                     keywords = AfterAccess;
-                    return DeclSlot.KeywordsAndNames;
+                    return DeclSlot.KeywordsOnly;
                 // `ReDim arr|` / `ReDim arr(0 To n)|`：名字是既有数组
                 case "redim":
                     if (!atHead) return DeclSlot.None;
