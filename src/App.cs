@@ -803,6 +803,20 @@ namespace VbeComplete
                 }
                 _swallowed[vk] = now;
             }
+
+            // ★"Shift 轻敲"这条闸：Shift 还按着、又没有 Ctrl/Alt 陪同时把键吞掉，
+            //   输入法在焦点窗口里看到的就只剩「Shift 按下 → 抬起，中间什么都没有」——
+            //   那正好是一次"轻敲 Shift"，微软拼音据此把中/英切走：实测输入法状态由
+            //   0x0401 变 0x0000，之后打 nihao 出来的是 nihao 而不是「你好」；
+            //   同一场景下只装钩子但不吞键，状态不变 ⇒ 是我们把键藏起来造成的。
+            //   补一对 Ctrl down/up 当挡箭牌：输入法看见中间有键就不算轻敲，而"裸 Ctrl
+            //   按一下又抬起"对任何编辑器都是空操作。必须在此刻发 —— 等 Shift 抬起来，
+            //   输入法已经判完了。Ctrl/Alt 本来就按着时不用补（实测 Ctrl+Shift+Enter
+            //   这种组合不会被判成轻敲，补了反而会造出一次假的 Ctrl 抬起）。
+            if (Native.Down(Native.VK_SHIFT) &&
+                !Native.Down(Native.VK_CONTROL) && !Native.Down(Native.VK_MENU))
+                Native.SendTap(Native.VK_CONTROL);
+
             return (IntPtr)1;
         }
 

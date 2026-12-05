@@ -298,6 +298,12 @@ namespace VbeComplete
             return SendInput((uint)n, exact, Marshal.SizeOf(typeof(INPUT))) == (uint)n;
         }
 
+        /// <summary>
+        /// 注入一次"轻敲"：按下立刻抬起。给输入法看的 —— 它把"Shift 按住期间没有别
+        /// 的键"判成一次 Shift 轻敲并切中/英，所以吞键时要补这么一下（见 App.Swallow）。
+        /// </summary>
+        public static bool SendTap(int vk) => SendVk(vk);
+
         private static INPUT VkInput(int vk, bool up)
         {
             INPUT it = new INPUT();
