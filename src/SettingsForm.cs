@@ -1,4 +1,8 @@
-// 设置界面（托盘右键 →「设置…」/ 双击托盘）：常用 / 快捷键 / 候选 / 外观 / 词库 五页。
+// 主界面（托盘右键 →「设置…」/ 双击托盘 / --settings）：按模块分板块的配置中心。
+// · 左侧是当前模块的子页，顶部是模块切换（目前「VBE 补全」「快捷收纳盒」；以后加功能
+//   只需往 Modules / ModulePages / ModulePageIds 里添一行）；
+// · VBE 板块：常用 / 快捷键 / 候选 / 外观 / 词库 五页（原有设置，保存/恢复默认逻辑不变）；
+// · 快捷收纳盒板块：收纳项管理（增删改、排序、换图标、失焦隐藏），改动立即保存。
 // ★保存只写"改过"的项；「恢复默认」= 把那行重新注释掉并写回模板默认值，不是删行
 //   （注释掉 = 用默认值，行上的中文说明要留着）。
 // ★绝大多数项即时生效（Settings 现读 + App.ReloadSettings）；只有候选窗字体/配色要重建样式。
@@ -14,7 +18,7 @@ using System.Windows.Forms;
 
 namespace VbeComplete
 {
-    internal sealed class SettingsForm : Form
+    internal sealed partial class SettingsForm : Form
     {
         // ---- 一项配置在界面上的样子 ----
         private sealed class Row
@@ -40,7 +44,20 @@ namespace VbeComplete
             public long UserActTs;             // 最近一次"用户真的在列表上按了鼠标/键"的时刻
         }
 
-        private static readonly string[] PageNames = { "常用", "快捷键", "候选", "外观", "词库" };
+        // ---- 模块（板块）定义：以后新增功能按这三个数组同序往后加 ----
+        private static readonly string[] ModuleNames = { "VBE 补全", "快捷收纳盒" };
+        private static readonly string[][] ModulePages =
+        {
+            new[] { "常用", "快捷键", "候选", "外观", "词库" },
+            new[] { "收纳项" },
+        };
+        private static readonly int[][] ModulePageIds =
+        {
+            new[] { 0, 1, 2, 3, 4 },
+            new[] { 5 },
+        };
+        private const int QuickBoxPage = 5;
+        private const int PageCount = 6;
 
         /// <summary>
         /// "用户刚在词库列表上按过鼠标/键"的认账窗口。勾选只可能紧跟在一次真实点击/按键之后，
@@ -50,6 +67,8 @@ namespace VbeComplete
 
         private readonly Action _onSaved;              // 设置保存后（App 重读 + 重画候选窗）
         private readonly Action _onWordBankChanged;    // 词库改动后（清候选池）
+        private readonly Action _onQuickBoxChanged;    // 收纳盒数据改动后（让已经建好的收纳盒窗口重读）
+        private readonly Action _onOpenQuickBox;       // 「打开收纳盒」按钮（App 唤出 Ctrl+M 那个窗）
 
         private readonly Font _uiFont;
         private readonly Font _boldFont;
@@ -59,14 +78,25 @@ namespace VbeComplete
         private Panel _host;
         private Panel[] _pages;
         private Label _status;
+        private Button[] _moduleTabs;
+        private Button _saveButton;
+        private Button _resetButton;
+
+        private int _module = 0;                       // 当前板块
+        private int _navModule = -1;                   // 左侧导航里现在填的是哪个板块的子页
+        private int _currentPage = 0;                  // 当前全局页号（_pages 下标）
+        private bool _navSyncing;                      // 程序性切页/换板块，别把事件当用户点击
 
         private readonly List<Row> _rows = new List<Row>();
         private readonly List<BankView> _banks = new List<BankView>();
 
-        public SettingsForm(Action onSaved, Action onWordBankChanged, int startPage = 0)
+        public SettingsForm(Action onSaved, Action onWordBankChanged, int startPage = 0,
+            Action onQuickBoxChanged = null, Action onOpenQuickBox = null)
         {
             _onSaved = onSaved;
             _onWordBankChanged = onWordBankChanged;
+            _onQuickBoxChanged = onQuickBoxChanged;
+            _onOpenQuickBox = onOpenQuickBox;
 
             Text = "VbeComplete 设置";
             try { Icon = IconAssets.Window(); } catch { }
@@ -83,7 +113,7 @@ namespace VbeComplete
             KeyPreview = true;
 
             BuildUi();
-            SelectPage(startPage);
+            ShowPage(startPage);
 
             KeyDown += (s, e) =>
             {
@@ -113,16 +143,72 @@ namespace VbeComplete
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 2,
-                RowCount = 2,
+                RowCount = 3,
                 BackColor = UiTheme.Body,
                 Margin = new Padding(0),
             };
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 156f));
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 52f));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 58f));
 
-            // ---- 左侧导航 ----
+            // ---- 顶栏：品牌 + 板块切换（以后加功能就往 ModuleNames / ModulePages 里加） ----
+            var top = new Panel { Dock = DockStyle.Fill, BackColor = Color.White, Margin = new Padding(0) };
+            top.Paint += (s, e) =>
+            {
+                using (var pen = new Pen(UiTheme.Line))
+                    e.Graphics.DrawLine(pen, 0, top.Height - 1, top.Width, top.Height - 1);
+            };
+            var brand = new Label
+            {
+                Text = "VbeComplete",
+                AutoSize = true,
+                Font = _boldFont,
+                ForeColor = UiTheme.Accent,
+                BackColor = Color.White,
+                Location = new Point(18, 16),
+            };
+            top.Controls.Add(brand);
+
+            var tabs = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                BackColor = Color.White,
+                Padding = new Padding(150, 9, 0, 0),
+                Margin = new Padding(0),
+            };
+            _moduleTabs = new Button[ModuleNames.Length];
+            for (int m = 0; m < ModuleNames.Length; m++)
+            {
+                int mi = m;
+                var tb = new Button
+                {
+                    Text = ModuleNames[m],
+                    AutoSize = false,
+                    Size = new Size(TextRenderer.MeasureText(ModuleNames[m], _boldFont).Width + 36, 34),
+                    FlatStyle = FlatStyle.Flat,
+                    BackColor = Color.White,
+                    ForeColor = UiTheme.Text,
+                    Font = _boldFont,
+                    Cursor = Cursors.Hand,
+                    Margin = new Padding(0, 0, 6, 0),
+                    UseVisualStyleBackColor = false,
+                    TabStop = false,
+                };
+                tb.FlatAppearance.BorderSize = 0;
+                tb.FlatAppearance.MouseOverBackColor = UiTheme.SelectBg;
+                tb.Click += (s, e) => ShowPage(ModulePageIds[mi][0]);
+                tabs.Controls.Add(tb);
+                _moduleTabs[m] = tb;
+            }
+            top.Controls.Add(tabs);
+            root.Controls.Add(top, 0, 0);
+            root.SetColumnSpan(top, 2);
+
+            // ---- 左侧导航：当前板块的子页 ----
             _nav = new ListBox
             {
                 Dock = DockStyle.Fill,
@@ -134,24 +220,30 @@ namespace VbeComplete
                 ForeColor = UiTheme.Text,
                 Margin = new Padding(0, 8, 0, 0),
             };
-            foreach (var n in PageNames) _nav.Items.Add(n);
             _nav.DrawItem += NavDraw;
-            _nav.SelectedIndexChanged += (s, e) => SelectPage(_nav.SelectedIndex);
-            root.Controls.Add(_nav, 0, 0);
+            _nav.SelectedIndexChanged += (s, e) =>
+            {
+                if (_navSyncing) return;
+                int i = _nav.SelectedIndex;
+                if (_module < 0 || _module >= ModulePageIds.Length) return;
+                if (i >= 0 && i < ModulePageIds[_module].Length) ShowPage(ModulePageIds[_module][i]);
+            };
+            root.Controls.Add(_nav, 0, 1);
 
             // ---- 右侧页面 ----
             _host = new Panel { Dock = DockStyle.Fill, BackColor = UiTheme.Body, Margin = new Padding(0) };
-            root.Controls.Add(_host, 1, 0);
+            root.Controls.Add(_host, 1, 1);
 
-            _pages = new Panel[PageNames.Length];
+            _pages = new Panel[PageCount];
             _pages[0] = BuildCommonPage();
             _pages[1] = BuildHotkeyPage();
             _pages[2] = BuildCandidatePage();
             _pages[3] = BuildLookPage();
             _pages[4] = BuildWordBankPage();
+            _pages[5] = BuildQuickBoxPage();
             foreach (var p in _pages) { p.Visible = false; _host.Controls.Add(p); }
 
-            // ---- 底栏 ----
+            // ---- 底栏（VBE 板块用；收纳盒页的改动是即时保存的，保存/恢复默认在那边置灰） ----
             var bar = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
@@ -175,19 +267,19 @@ namespace VbeComplete
                 AutoSize = true, WrapContents = false, FlowDirection = FlowDirection.RightToLeft,
                 BackColor = UiTheme.Body, Anchor = AnchorStyles.Right, Margin = new Padding(0),
             };
-            var save = UiTheme.Primary("保存");
-            save.Size = new Size(110, 34);
-            save.Click += (s, e) => SaveAll();
-            var reset = UiTheme.Plain("恢复默认", 110);
-            reset.Size = new Size(110, 34);
-            reset.Click += (s, e) => ResetDefaults();
-            btns.Controls.Add(save);
-            btns.Controls.Add(reset);
+            _saveButton = UiTheme.Primary("保存");
+            _saveButton.Size = new Size(110, 34);
+            _saveButton.Click += (s, e) => SaveAll();
+            _resetButton = UiTheme.Plain("恢复默认", 110);
+            _resetButton.Size = new Size(110, 34);
+            _resetButton.Click += (s, e) => ResetDefaults();
+            btns.Controls.Add(_saveButton);
+            btns.Controls.Add(_resetButton);
             bar.Controls.Add(btns, 1, 0);
 
             // 底栏横跨两列
             root.SetColumnSpan(bar, 2);
-            root.Controls.Add(bar, 0, 1);
+            root.Controls.Add(bar, 0, 2);
 
             Controls.Add(root);
         }
@@ -209,19 +301,76 @@ namespace VbeComplete
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         }
 
-        /// <summary>从外面切页（托盘「添加关键字」直接落到词库页）。</summary>
-        public void GoPage(int i) => SelectPage(i);
+        /// <summary>从外面切页（托盘「添加关键字」直接落到词库页；收纳盒是第 5 页）。</summary>
+        public void GoPage(int i) => ShowPage(i);
 
-        private void SelectPage(int i)
+        /// <summary>按全局页号显示页面，并同步顶部板块、左侧导航与底栏状态。</summary>
+        private void ShowPage(int pageId)
         {
-            if (i < 0 || i >= _pages.Length || _pages[i] == null) return;
-            for (int k = 0; k < _pages.Length; k++)
-                if (_pages[k] != null) _pages[k].Visible = k == i;
-            if (_nav.SelectedIndex != i) _nav.SelectedIndex = i;
+            if (pageId < 0 || pageId >= PageCount || _pages[pageId] == null) return;
+
+            int targetModule = 0, navIndex = 0;
+            bool found = false;
+            for (int m = 0; m < ModulePageIds.Length && !found; m++)
+            {
+                for (int k = 0; k < ModulePageIds[m].Length; k++)
+                {
+                    if (ModulePageIds[m][k] != pageId) continue;
+                    targetModule = m;
+                    navIndex = k;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return;
+
+            _module = targetModule;
+            for (int m = 0; m < _moduleTabs.Length; m++)
+            {
+                bool active = m == targetModule;
+                _moduleTabs[m].BackColor = active ? UiTheme.Accent : Color.White;
+                _moduleTabs[m].ForeColor = active ? Color.White : UiTheme.Text;
+                _moduleTabs[m].FlatAppearance.MouseOverBackColor = active ? UiTheme.AccentDark : UiTheme.SelectBg;
+            }
+
+            if (_navModule != targetModule)
+            {
+                _navSyncing = true;
+                _nav.BeginUpdate();
+                _nav.Items.Clear();
+                foreach (var name in ModulePages[targetModule]) _nav.Items.Add(name);
+                _nav.EndUpdate();
+                _nav.SelectedIndex = navIndex;
+                _navSyncing = false;
+                _navModule = targetModule;
+            }
+            else if (_nav.SelectedIndex != navIndex)
+            {
+                _navSyncing = true;
+                _nav.SelectedIndex = navIndex;
+                _navSyncing = false;
+            }
+
+            for (int k = 0; k < PageCount; k++)
+                if (_pages[k] != null) _pages[k].Visible = k == pageId;
+            _currentPage = pageId;
+
+            bool isQuickBox = pageId == QuickBoxPage;
+            if (_saveButton != null) { _saveButton.Visible = !isQuickBox; _saveButton.Enabled = !isQuickBox; }
+            if (_resetButton != null) { _resetButton.Visible = !isQuickBox; _resetButton.Enabled = !isQuickBox; }
+
             // 进词库页时把**每个**页签都刷一遍（外面可能改过库）。
-            // 只刷 _banks[0] 的话，「函数与类型」那个页签从建出来到关窗一次都没填过，
-            //   永远空白（用户报"关键字能显示，函数页不显示"）。
-            if (i == 4) foreach (var v in _banks) ReloadBank(v);
+            if (pageId == 4) foreach (var v in _banks) ReloadBank(v);
+
+            if (isQuickBox)
+            {
+                LoadQuickBoxFromStore();
+                SetStatus("收纳盒的改动会立即保存，不需要点「保存」。", false);
+            }
+            else if (_status != null && _status.Text.StartsWith("收纳盒的改动", StringComparison.Ordinal))
+            {
+                _status.Text = "";
+            }
         }
 
         // ==================================================================

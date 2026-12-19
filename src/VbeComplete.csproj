@@ -4,6 +4,10 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
+    <!-- 快捷收纳盒（原 QuickBox）的界面还是 WPF：两套 UI 框架可同进程共存，
+         但 App.xaml 之类的自动入口要关掉（入口仍是 Program.Main）。 -->
+    <UseWPF>true</UseWPF>
+    <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
     <Nullable>disable</Nullable>
     <LangVersion>latest</LangVersion>
     <AssemblyName>VbeComplete</AssemblyName>
@@ -23,7 +27,7 @@
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
     <InvariantGlobalization>false</InvariantGlobalization>
-    <!-- 只依赖 .NET 运行时，不打包成单文件（60MB 太胖）；机器上装了 SDK 就有运行时 -->
+    <!-- 框架依赖发布：exe + dll，不打包 .NET 运行时；机器上装了 .NET 10 运行时即可运行 -->
     <SelfContained>false</SelfContained>
   </PropertyGroup>
 
@@ -33,6 +37,22 @@
     <EmbeddedResource Include="app.ico">
       <LogicalName>VbeComplete.app.ico</LogicalName>
     </EmbeddedResource>
+  </ItemGroup>
+
+  <!-- 快捷收纳盒：图标库不打包，跟原版 QuickBox 一样放在 exe 旁边的 icons\ 文件夹里
+       （app.png 是窗口 Logo，也放 exe 旁边）。Link 把它们摆到发布目录根部，
+       而不是跟着源码路径变成 QuickBox\icons\。 -->
+  <ItemGroup>
+    <None Update="QuickBox\icons\**\*.png">
+      <Link>icons\%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+    <None Update="QuickBox\app.png">
+      <Link>app.png</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
   </ItemGroup>
 
   <!-- 测试工程要碰产品内部类型（候选池、作用域、列↔字符换算都得贴着实现测），

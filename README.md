@@ -33,6 +33,19 @@ Windows 上给 **VBA 编辑器（VBE）** 用的代码补全与输入辅助工�
 
 以上每一条都能在「设置…」里单独关掉，关掉后按键原样还给 VBE。
 
+**快捷收纳盒（原 QuickBox，已合并进来）**
+- 主界面（托盘「设置…」/ `--settings`）顶部按板块切换：**VBE 补全**（常用 / 快捷键 / 候选 / 外观 / 词库）
+  与 **快捷收纳盒**（收纳项），以后新增功能直接往后加板块
+- 「快捷收纳盒」板块可直接管理收纳项：打开收纳盒、添加应用 / 文件夹 / 文件、上移 / 下移、重命名、
+  启动参数、更换图标、提取图标、移除、失焦自动隐藏；改动即时保存，和 `Ctrl+M` 的小窗读同一份数据
+- 按 `Ctrl+M` 全局唤出 / 收起（也可点主界面上方的「打开收纳盒 (Ctrl+M)」）：把常用的**软件 / 文件夹 / 文件**收进一个小窗口，双击图标即打开
+- 不往托盘加菜单项也不加图标；`Esc` 隐藏、`Ctrl+F` 聚焦搜索框、`Enter` 打开选中项、`↑/↓` 移动
+- 右上角「添加」可选应用程序 / 文件夹 / 文件，也支持把文件、文件夹直接拖进窗口
+- 卡片右键：以管理员身份运行（.exe）、打开所在位置、更换图标、从文件提取图标、重命名、编辑启动参数、上移 / 下移、移除
+- 自带 500 个图标，和原版 QuickBox 一样放在 exe 旁边的 `icons\` 文件夹（不打包进 exe）；自定义图片也可以直接丢进去
+- 右键齿轮：开机自启（与 VbeComplete 共用同一项）、失焦自动隐藏
+- 收纳列表存在 `%AppData%\QuickBox\data.json`（每次保存自动留 `data.json.bak` 备份，提取的图标在 `%AppData%\QuickBox\data\icons\`），与独立版 QuickBox 数据通用
+
 ## 构建
 
 需要 .NET 10 SDK。
@@ -41,7 +54,10 @@ Windows 上给 **VBA 编辑器（VBE）** 用的代码补全与输入辅助工�
 build.bat
 ```
 
-产物是单文件 `dist\VbeComplete.exe`（依赖已装的 .NET 运行时，不打包运行时）。
+产物在 `dist\`：`VbeComplete.exe`（启动壳）+ `VbeComplete.dll`（程序本体）+
+`VbeComplete.deps.json` / `VbeComplete.runtimeconfig.json`，以及 `app.png` 和 `icons\`
+图标库（500 个 PNG）。框架依赖发布，不打包 .NET 运行时；发布时会自动从 `src\QuickBox\`
+拷图标，迁移时把整个 `dist` 文件夹一起带走即可。
 双击 `run-cs.bat` 启动，`stop-cs.bat` 结束；发布时报 "Access denied" 说明旧进程还占着
 `dist\VbeComplete.exe`，先 `stop-cs.bat`。
 
@@ -75,7 +91,12 @@ DB Browser for SQLite 之类的工具改也可以，那种改法要重启程序�
 ## 结构
 
 ```
-src/          C# 源码（WinForms + 托盘，单文件发布）
+src/          C# 源码（WinForms + 托盘 + WPF 收纳盒，发布为 exe + dll）
+  SettingsForm.cs        主界面：顶部分板块（VBE 补全 / 快捷收纳盒）+ 左侧子页
+  SettingsForm.QuickBox.cs   主界面「快捷收纳盒」板块（收纳项增删改，直接读写 data.json）
+  QuickBoxIconPickerForm.cs  主界面「更换图标…」用的 WinForms 图标库选择框
+  QuickBox/   快捷收纳盒（原 QuickBox）的 WPF 界面、模型、服务、图标库（发布时拷到 exe 旁边）
+  QuickBoxHost.cs   把 WPF 收纳盒挂进 WinForms 主循环：Ctrl+M 热键、按需建窗、退出清理
 settings.example.ini   配置模板
 build.bat / run-cs.bat / stop-cs.bat
 性能开销清单.md         CPU / 内存开销的逐项账目

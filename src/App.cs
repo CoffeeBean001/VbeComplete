@@ -25,6 +25,7 @@ namespace VbeComplete
         private readonly Engine _eng;
         private readonly PopupForm _popup = new PopupForm();
         private readonly Control _disp = new Control();
+        private QuickBoxHost _quickBox;           // 快捷收纳盒（原 QuickBox，Ctrl+M 唤出）
 
         private System.Windows.Forms.Timer _timer;
         private NotifyIcon _tray;
@@ -207,7 +208,10 @@ namespace VbeComplete
             try { _eng.InvalidatePool(); } catch { }
         }
 
-        /// <summary>打开设置窗口（page：0 常用 / 1 快捷键 / 2 候选 / 3 外观 / 4 词库）。</summary>
+        /// <summary>
+        /// 打开主界面（顶部两个板块：VBE 补全 / 快捷收纳盒）。
+        /// page：0 常用 / 1 快捷键 / 2 候选 / 3 外观 / 4 词库 / 5 收纳项。
+        /// </summary>
         internal void OpenSettings(int page = 0)
         {
             try
@@ -215,7 +219,9 @@ namespace VbeComplete
                 _eng.Hide();
                 if (_settingsForm == null || _settingsForm.IsDisposed)
                 {
-                    _settingsForm = new SettingsForm(ReloadSettings, () => _eng.InvalidatePool(), page);
+                    _settingsForm = new SettingsForm(ReloadSettings, () => _eng.InvalidatePool(), page,
+                        () => _quickBox?.ReloadData(),
+                        () => { try { _eng.Hide(); } catch { } _quickBox?.Show(); });
                     _settingsForm.FormClosed += (s, e) =>
                     {
                         _settingsForm = null;
@@ -239,6 +245,17 @@ namespace VbeComplete
             // 必须放在 SetupTray 之前：托盘菜单里的勾选状态是在建菜单时读注册表的，
             // 顺序反过来会看到"已经登记了但菜单上没勾"。
             try { AutoStart.Sync(); } catch { }
+
+            // 快捷收纳盒：WPF 部分在这里初始化，全局热键 Ctrl+M 随之注册（不用等窗口第一次打开）。
+            try
+            {
+                QuickBoxHost.ExitRequested = () => RequestExit();
+                _quickBox = new QuickBoxHost();
+                _quickBox.BeforeToggle = () => { try { _eng.Hide(); } catch { } };
+                _quickBox.Initialize();
+            }
+            catch { _quickBox = null; }
+
             SetupTray();
             StartHook();
             StartShowListener();
@@ -1435,6 +1452,8 @@ namespace VbeComplete
             try { if (_hookHandle != IntPtr.Zero) Native.UnhookWindowsHookEx(_hookHandle); } catch { }
             try { _showEvent?.Dispose(); } catch { }
             try { _popup.Hide(); _popup.Dispose(); } catch { }
+            try { _quickBox?.Dispose(); } catch { }
+            _quickBox = null;
             try { _snippetForm?.Hide(); _snippetForm?.Dispose(); } catch { }
             try { _snippetStore?.Dispose(); } catch { }
             try { _settingsForm?.Hide(); _settingsForm?.Dispose(); } catch { }
